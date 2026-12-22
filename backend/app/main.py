@@ -489,7 +489,9 @@ async def authorized_job(redis: Redis, job_id: str, token: str) -> dict[str, str
 
 
 async def cancel_job_transition(redis: Redis, job_id: str) -> str | None:
-    expires_at, expires_score = result_expiration()
+    # Cancelled jobs have no downloadable result.
+    ttl = min(settings.result_ttl_seconds, 3600)
+    expires_at, expires_score = result_expiration(ttl)
     previous = await redis.eval(
         """
         local status = redis.call('HGET', KEYS[1], 'status')
@@ -514,7 +516,7 @@ async def cancel_job_transition(redis: Redis, job_id: str) -> str | None:
         JobStatus.RUNNING.value,
         JobStatus.CANCELLED.value,
         expires_at,
-        settings.result_ttl_seconds,
+        ttl,
         expires_score,
         job_id,
     )

@@ -147,8 +147,9 @@ async def create_job_record(
     return record
 
 
-def result_expiration() -> tuple[str, float]:
-    expires = utcnow() + timedelta(seconds=settings.result_ttl_seconds)
+def result_expiration(ttl_seconds: int | None = None) -> tuple[str, float]:
+    ttl = settings.result_ttl_seconds if ttl_seconds is None else ttl_seconds
+    expires = utcnow() + timedelta(seconds=ttl)
     return iso(expires), expires.timestamp()
 
 

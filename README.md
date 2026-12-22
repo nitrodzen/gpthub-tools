@@ -12,7 +12,7 @@ Public, bilingual file tools for [tools.gpthub.ru](https://tools.gpthub.ru): ima
 - Convert DOC, DOCX, ODT, and RTF into a single-sheet XLSX layout.
 - Convert XLS, XLSX, ODS, and CSV to DOCX, rendering each non-empty worksheet as a Word table and using saved formula values (or formula text when no cached value exists).
 - Merge and split PDFs, create PDFs from images, and render PDF pages to PNG, JPEG, or WebP.
-- Select files once. The browser sends consecutive batches of up to 20 files or 249 MiB, keeping settings and order. Keep the tab open until all uploads are acknowledged. The API schedules accepted batches in order even if the browser closes. Results expire one hour after each batch completes.
+- Select files once. The browser sends consecutive batches of up to 20 files or 249 MiB, keeping settings and order. Keep the tab open until all uploads are acknowledged. The API schedules accepted batches in order even if the browser closes. Results expire 24 hours after each batch completes.
 - Each batch can be saved separately. For smaller outputs the browser can combine them into one ZIP grouped by batch, or one PDF for merge and images-to-PDF. Joining is limited to 128 MiB of input to bound memory use.
 - No tool has an hourly file quota. Two workers serve each of the AI and local queues. The API accepts up to six jobs per queue including running jobs and pending uploads. When busy, the browser checks capacity again before uploading. Keep the tab open while waiting.
 - Abuse controls allow up to three active jobs per address across tools and at most 12 upload starts per address in 10 seconds. A shared 420 MiB multipart budget and a free disk reserve protect temporary storage. Existing upload, page, image and execution limits apply to each job.
@@ -76,7 +76,7 @@ PYTHONPATH=. python -m pytest
 
 Copy `.env.example` to `.env` for overrides. Generate a unique `APP_SECRET` in production. The file is ignored by Git and must remain server-side. The public repository contains no production hostnames, private IPs, TLS material, model weights or runtime data.
 
-Uploads are limited by file size, aggregate job size, type, signature, pixel/page count, Office structure, malware scan, per-IP rate limits, a maximum of three concurrent jobs per IP, and worker concurrency. Encrypted and macro-bearing Office documents are rejected. Inputs are deleted after processing; results expire after 60 minutes.
+Uploads are limited by file size, aggregate job size, type, signature, pixel/page count, Office structure, malware scan, per-IP rate limits, a maximum of three concurrent jobs per IP, and worker concurrency. Encrypted and macro-bearing Office documents are rejected. Inputs are deleted after processing; results expire after 24 hours.
 
 The optional metrics database stores only technical aggregates for 365 days. It contains no filenames, file contents, IP addresses, capability tokens, or job options.
 

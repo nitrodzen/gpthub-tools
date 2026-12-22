@@ -8,7 +8,7 @@ Do not open a public issue for a vulnerability that could expose user files or s
 
 - The service uses allowlists, signature checks, ClamAV scanning, random server-side names, job capability tokens, and restricted worker containers.
 - User filenames and file contents are not written to application logs.
-- Inputs are removed after processing. Outputs expire after 60 minutes.
+- Inputs are removed after processing. Outputs expire after 24 hours.
 - Password-protected PDFs and scanned PDF-to-DOCX requests are rejected.
 
 ## Public repository boundary

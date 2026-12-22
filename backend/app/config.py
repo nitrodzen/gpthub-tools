@@ -27,7 +27,7 @@ class Settings:
     clamav_host: str = os.getenv("CLAMAV_HOST", "clamav")
     clamav_port: int = int(os.getenv("CLAMAV_PORT", "3310"))
     clamav_required: bool = _bool("CLAMAV_REQUIRED", True)
-    result_ttl_seconds: int = int(os.getenv("RESULT_TTL_SECONDS", "3600"))
+    result_ttl_seconds: int = int(os.getenv("RESULT_TTL_SECONDS", "86400"))
     job_ttl_seconds: int = int(os.getenv("JOB_TTL_SECONDS", "7200"))
     max_image_bytes: int = int(os.getenv("MAX_IMAGE_BYTES", str(50 * 1024 * 1024)))
     max_document_bytes: int = int(os.getenv("MAX_DOCUMENT_BYTES", str(100 * 1024 * 1024)))

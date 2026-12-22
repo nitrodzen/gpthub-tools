@@ -38,7 +38,9 @@ function ResultGroup({ parts, jobs, language }: {
   const [error, setError] = useState('')
   const complete = parts.reduce((n, item) => n + item.count, 0) === first.total
   const ready = complete && parts.every(item => jobs[item.capability.jobId]?.status === 'succeeded')
-  const time = (date: number | string) => new Date(date).toLocaleTimeString(language, { hour: '2-digit', minute: '2-digit' })
+  const time = (date: number | string) => new Date(date).toLocaleString(language === 'ru' ? 'ru-RU' : 'en-GB', {
+    day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit',
+  })
 
   async function download(items: Receipt[]) {
     setSaving(true)
@@ -167,7 +169,7 @@ export function Results({ language }: { language: Language }) {
         <div className="results-head"><h2 id="results-title">{label}</h2>
           <button className="icon-button" aria-label={ru ? 'Закрыть' : 'Close'} onClick={() => dialog.current?.close()}>×</button>
         </div>
-        <p>{ru ? 'Задания из этого браузера. Каждую часть можно скачать в течение часа после её обработки.' : 'Jobs from this browser. Download each part within one hour of completion.'}</p>
+        <p>{ru ? 'Задания из этого браузера. Каждую часть можно скачать в течение 24 часов после её обработки.' : 'Jobs from this browser. Download each part within 24 hours of completion.'}</p>
         {unavailable && <p role="alert">{ru ? 'Не удалось проверить часть заданий. Повторяем автоматически.' : 'Some jobs could not be checked. Retrying automatically.'}</p>}
         {!groups.size && <div className="results-empty">{ru ? 'Пока нет доступных заданий' : 'No recent jobs'}</div>}
         {Array.from(groups, ([id, parts]) => <ResultGroup key={id} parts={parts} jobs={jobs} language={language} />)}

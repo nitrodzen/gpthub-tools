@@ -13,7 +13,8 @@ from .storage import release_active_job
 
 async def cleanup_once(redis: Redis) -> int:
     settings.jobs_root.mkdir(parents=True, exist_ok=True)
-    cutoff = time.time() - settings.result_ttl_seconds
+    # Longer download windows must not prolong storage of abandoned uploads.
+    cutoff = time.time() - min(settings.result_ttl_seconds, 3600)
     removed = 0
     for directory in settings.jobs_root.iterdir():
         if not directory.is_dir() or directory.stat().st_mtime >= cutoff:

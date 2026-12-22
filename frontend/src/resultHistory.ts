@@ -13,6 +13,13 @@ export type Receipt = {
   count: number
   total: number
   capability: JobCapability
+  pending?: boolean
+}
+
+// While the tab was closed the server may have replaced the queue deadline
+// with a full download window. Always recheck the job before offering a file.
+export function canRestore(expiresAt: string, pending: boolean) {
+  return Date.parse(expiresAt) + (pending ? 24 * 60 * 60 * 1000 : 0) > Date.now()
 }
 
 export function preference(key: string) {
@@ -32,7 +39,7 @@ function keyOf(item: Receipt) {
 
 export function remember(item: Receipt) {
   if (!item.capability.token || !item.capability.jobId) return false
-  const saved = store(keyOf(item), JSON.stringify(item))
+  const saved = store(keyOf(item), JSON.stringify({ pending: true, ...item }))
   if (saved) window.dispatchEvent(new Event(RESULTS_CHANGED))
   return saved
 }
@@ -55,7 +62,7 @@ export function receipts(): Receipt[] {
       try {
         const item = JSON.parse(localStorage.getItem(key) || 'null') as Receipt
         if (!item?.capability?.token || !item.capability.jobId || keyOf(item) !== key ||
-          !(Date.parse(item.capability.expiresAt) > Date.now())) {
+          !canRestore(item.capability.expiresAt, !!item.pending)) {
           localStorage.removeItem(key)
           continue
         }
@@ -68,13 +75,14 @@ export function receipts(): Receipt[] {
 
 export function recordStatus(item: Receipt, job: Job) {
   if (job.status === 'cancelled') return forget(item)
-  if (!job.expiresAt || job.expiresAt === item.capability.expiresAt) return
+  if (!job.expiresAt) return
+  const pending = job.status === 'queued' || job.status === 'running'
   const current = preference(keyOf(item))
   if (!current) return
   try {
     const previous = JSON.parse(current) as Receipt
-    if (previous.capability.jobId === item.capability.jobId && previous.capability.expiresAt !== job.expiresAt) {
-      remember({ ...item, capability: { ...item.capability, expiresAt: job.expiresAt } })
-    }
+    if (previous.capability.jobId !== item.capability.jobId || (pending && previous.pending === false)) return
+    if (previous.pending === pending && previous.capability.expiresAt === job.expiresAt) return
+    remember({ ...previous, pending, capability: { ...previous.capability, expiresAt: job.expiresAt } })
   } catch { /* Bad local data must not prevent processing. */ }
 }

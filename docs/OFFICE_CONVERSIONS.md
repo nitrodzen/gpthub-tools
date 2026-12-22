@@ -69,4 +69,4 @@ Warnings are returned in the successful job status response. They describe a usa
 - LibreOffice and the conversion libraries run inside the unprivileged, read-only local worker containers with temporary storage separated from retained job results. Those workers attach only to a Docker `internal: true` network: they can reach Redis and ClamAV, but have no internet egress.
 - Output conversion is not a forensic sanitization guarantee. Treat untrusted downloads according to your normal document-security policy and inspect warnings before use.
 
-Inputs are deleted when processing finishes or fails. Results are protected by the job capability token and expire after 60 minutes, as described in the [privacy notice](PRIVACY.md).
+Inputs are deleted when processing finishes or fails. Results are protected by the job capability token and expire after 24 hours, as described in the [privacy notice](PRIVACY.md).

@@ -122,7 +122,7 @@ async def test_orphan_scan_keeps_fresh_terminal_result_from_long_queued_job(
     monkeypatch.setattr(
         cleanup,
         "settings",
-        SimpleNamespace(jobs_root=tmp_path, result_ttl_seconds=3600),
+        SimpleNamespace(jobs_root=tmp_path, result_ttl_seconds=86400),
     )
 
     assert await cleanup.cleanup_once(redis) == 0
@@ -177,3 +177,16 @@ async def test_expiration_sweep_cleans_running_job_with_dead_owner(tmp_path, mon
     assert not job_root.exists()
     assert redis.deleted == ["job:dead-job"]
     release.assert_awaited_once_with(redis, "ip", "dead-job")
+
+
+@pytest.mark.asyncio
+async def test_long_result_window_does_not_keep_abandoned_uploads(tmp_path, monkeypatch) -> None:
+    directory = tmp_path / "orphan"
+    directory.mkdir()
+    old = time.time() - 7200
+    os.utime(directory, (old, old))
+    monkeypatch.setattr(
+        cleanup, "settings", SimpleNamespace(jobs_root=tmp_path, result_ttl_seconds=86400)
+    )
+    assert await cleanup.cleanup_once(CleanupRedis({})) == 1
+    assert not directory.exists()

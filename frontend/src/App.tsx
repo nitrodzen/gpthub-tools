@@ -1,5 +1,5 @@
 import { Results } from './Results'
-import { forget, preference, receipts, recordStatus, remember, store, type Receipt } from './resultHistory'
+import { canRestore, forget, preference, receipts, recordStatus, remember, store, type Receipt } from './resultHistory'
 import { BatchPanel, save } from './BatchPanel'
 import { canLeave, newQueue, running, runQueue, splitBatches, submitWhenReady, type Queue } from './batches'
 import QrTool from './QrTool'
@@ -76,7 +76,8 @@ function readTrackedJobs(): TrackedJobs {
     const restored: TrackedJobs = {}
     for (const tab of ['upscale', 'remove', 'studio', 'convert', 'qr'] as Tab[]) {
       const entry = stored[tab]
-      if (!entry?.capability?.jobId || !entry.capability.token || !entry.operation || Date.parse(entry.job?.expiresAt || entry.capability.expiresAt || '') <= Date.now()) continue
+      if (!entry?.capability?.jobId || !entry.capability.token || !entry.operation) continue
+      if (!canRestore(entry.job?.expiresAt || entry.capability.expiresAt, isRunning(entry.job ?? null))) continue
       restored[tab] = {
         capability: entry.capability,
         receipt: entry.receipt || {
@@ -476,6 +477,7 @@ export default function App() {
       remember({
         group: entry.capability.jobId, created: entry.submittedAt, operation: entry.operation,
         first: 1, total: entry.fileCount, count: entry.fileCount,
+        pending: isRunning(entry.job),
         capability: { ...entry.capability, expiresAt: entry.job?.expiresAt || entry.capability.expiresAt },
       })
     }
