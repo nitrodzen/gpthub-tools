@@ -113,9 +113,22 @@ def client_ip(request: Request) -> str:
 
 
 RATE_WINDOW = 3600
+# Keep new operations metered until their workload has been reviewed.
+UNMETERED_CONVERSIONS = {
+    Operation.IMAGE_CONVERT,
+    Operation.DOCUMENT_CONVERT,
+    Operation.WORD_TO_EXCEL,
+    Operation.EXCEL_TO_WORD,
+    Operation.PDF_MERGE,
+    Operation.PDF_SPLIT,
+    Operation.IMAGES_TO_PDF,
+    Operation.PDF_TO_IMAGES,
+}
 
 
-def rate_bucket(ip_hash: str, operation: Operation) -> tuple[str, int]:
+def rate_bucket(ip_hash: str, operation: Operation) -> tuple[str, int] | None:
+    if operation in UNMETERED_CONVERSIONS:
+        return None
     if operation is Operation.UPSCALE_PREVIEW:
         return f"rate:preview:{ip_hash}", 80
     if operation in AI_OPERATIONS:
@@ -139,13 +152,16 @@ async def batch_wait(
     operation: Operation,
     units: Annotated[int, Query(ge=1, le=settings.max_files)],
 ) -> JSONResponse:
-    key, limit = rate_bucket(ip_digest(client_ip(request)), operation)
-    delay = await batch_delay(request.app.state.redis, key, limit, units)
+    bucket = rate_bucket(ip_digest(client_ip(request)), operation)
+    delay = await batch_delay(request.app.state.redis, *bucket, units) if bucket else 0
     return JSONResponse({"retryAfterSeconds": delay}, headers={"Cache-Control": "no-store"})
 
 
 async def consume_rate(redis: Redis, ip_hash: str, operation: Operation, units: int) -> None:
-    key, limit = rate_bucket(ip_hash, operation)
+    bucket = rate_bucket(ip_hash, operation)
+    if bucket is None:
+        return
+    key, limit = bucket
     now = time.time()
     await redis.zremrangebyscore(key, 0, now - RATE_WINDOW)
     delay = await batch_delay(redis, key, limit, units)
