@@ -32,10 +32,10 @@ it('keeps order at file, size, and merge boundaries', () => {
   expect(splitBatches([large, large, large]).map(b => b.length)).toEqual([2, 1])
 })
 
-it('waits before uploading and retries a rate race without skipping a part', async () => {
+it.each(['RATE_LIMITED', 'ACTIVE_JOB_EXISTS'])('waits and retries %s without skipping a part', async code => {
   vi.useFakeTimers()
   api.batchWait.mockResolvedValueOnce(45)
-  api.createJob.mockRejectedValueOnce({ code: 'RATE_LIMITED', retryAfterSeconds: 30 })
+  api.createJob.mockRejectedValueOnce({ code, retryAfterSeconds: 30 })
   const run = runQueue(batch(), controller.signal, publish)
   await vi.advanceTimersByTimeAsync(44000)
   expect(state.phase).toBe('wait')

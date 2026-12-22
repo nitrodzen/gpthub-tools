@@ -70,6 +70,33 @@ function delay(ms: number, signal: AbortSignal) {
   })
 }
 
+// A wait probe does not allocate a slot. If another client takes the last
+// one before the POST, only explicit pre-acceptance refusals are safe to retry.
+export async function submitWhenReady(
+  operation: Operation, files: File[], options: Queue['options'], signal: AbortSignal,
+  onWait: (resumeAt?: number) => void,
+): Promise<JobCapability | undefined> {
+  const size = files.reduce((total, file) => total + file.size, 0)
+  while (!signal.aborted) {
+    let wait = 0
+    try {
+      wait = await batchWait(operation, files.length, size)
+      if (signal.aborted) return
+      if (!wait) {
+        onWait()
+        return await createJob(operation, files, options)
+      }
+    } catch (caught) {
+      const error = caught as { code?: string; retryAfterSeconds?: number }
+      if (error.code !== 'RATE_LIMITED' && error.code !== 'ACTIVE_JOB_EXISTS') throw caught
+      wait = error.retryAfterSeconds || 5
+    }
+    const ms = Math.max(1, wait) * 1000
+    onWait(Date.now() + ms)
+    await delay(ms, signal)
+  }
+}
+
 // Keep capabilities until a result is fetched, so retrying a failed download
 // or status check never resubmits an accepted conversion.
 export async function runQueue(initial: Queue, signal: AbortSignal, publish: (queue: Queue) => void) {
@@ -89,22 +116,10 @@ export async function runQueue(initial: Queue, signal: AbortSignal, publish: (qu
     }
     part.error = undefined
     try {
-      while (!part.capability && !signal.aborted) {
+      if (!part.capability) {
         report('upload')
-        let wait = await batchWait(operation, part.files.length)
-        if (signal.aborted) break
-        if (!wait) {
-          try {
-            part.capability = await createJob(operation, part.files, options)
-            break
-          } catch (caught) {
-            const error = caught as { code?: string; retryAfterSeconds?: number }
-            if (error.code !== 'RATE_LIMITED') throw caught
-            wait = error.retryAfterSeconds || 60
-          }
-        }
-        report('wait', Date.now() + wait * 1000)
-        await delay(wait * 1000, signal)
+        part.capability = await submitWhenReady(operation, part.files, options, signal,
+          resumeAt => report(resumeAt ? 'wait' : 'upload', resumeAt))
       }
       const capability = part.capability
       if (capability) {

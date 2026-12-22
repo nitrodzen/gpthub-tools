@@ -1,5 +1,6 @@
+import { submitWhenReady } from './batches'
 import { useEffect, useRef, useState } from 'react'
-import { cancelJob, createJob, fetchResult, getJob, type JobCapability } from './api'
+import { cancelJob, fetchResult, getJob, type JobCapability } from './api'
 import type { Language } from './i18n'
 
 export const imageModels = [
@@ -51,6 +52,8 @@ export function ModelExplorer({ file, model, scale, strength, faceRestoration = 
   const generation = useRef(0)
   const urls = useRef<string[]>([])
   const active = useRef<JobCapability | null>(null)
+  const pending = useRef<AbortController | null>(null)
+  const [waiting, setWaiting] = useState(false)
   const runningRef = useRef(false)
   const key = `${model}:${scale}:${strength}:${faceRestoration}`
   const selected = cache[key]
@@ -61,17 +64,19 @@ export function ModelExplorer({ file, model, scale, strength, faceRestoration = 
   }, [file])
   useEffect(() => {
     generation.current++
-    setCache({}); setError(''); setRunning(false); runningRef.current = false
+    setWaiting(false); setCache({}); setError(''); setRunning(false); runningRef.current = false
     urls.current.forEach(URL.revokeObjectURL); urls.current = []
     if (active.current) void cancelJob(active.current).catch(() => undefined)
     active.current = null
-    return () => { generation.current++; urls.current.forEach(URL.revokeObjectURL); if (active.current) void cancelJob(active.current).catch(() => undefined) }
+    return () => { generation.current++; pending.current?.abort(); urls.current.forEach(URL.revokeObjectURL); if (active.current) void cancelJob(active.current).catch(() => undefined) }
   }, [file, crop.x, crop.y])
   const preview = async () => {
     if (!file || runningRef.current || cache[key]) return
     const current = generation.current
     runningRef.current = true; setRunning(true); setError('')
-    let capability: JobCapability | null = null
+    const controller = new AbortController()
+    pending.current = controller
+    let capability: JobCapability | undefined
     try {
       const bitmap = await createImageBitmap(file)
       const ratio = Math.min(1, 256 / Math.max(bitmap.width, bitmap.height))
@@ -84,11 +89,13 @@ export function ModelExplorer({ file, model, scale, strength, faceRestoration = 
       else canvas.getContext('2d')!.drawImage(bitmap, x, y, width, height, 0, 0, width, height)
       bitmap.close()
       const blob = await new Promise<Blob>((resolve, reject) => canvas.toBlob(value => value ? resolve(value) : reject(new Error('Preview unavailable')), 'image/png'))
+      capability = await submitWhenReady('upscale-preview', [new File([blob], 'preview.png', { type: 'image/png' })], { model, scale, strength, faceRestoration, format: 'png' }, controller.signal,
+        until => { if (current === generation.current) setWaiting(Boolean(until)) })
+      if (!capability) return
       const started = Date.now()
-      capability = await createJob('upscale-preview', [new File([blob], 'preview.png', { type: 'image/png' })], { model, scale, strength, faceRestoration, format: 'png' })
       if (current !== generation.current) { await cancelJob(capability); return }
       active.current = capability
-      while (current === generation.current && Date.now() - started < 180000) {
+      while (current === generation.current) {
         const job = await getJob(capability)
         if (job.status === 'failed' || job.status === 'cancelled') throw new Error(job.error?.code || 'Preview failed')
         if (job.status === 'succeeded') {
@@ -101,12 +108,12 @@ export function ModelExplorer({ file, model, scale, strength, faceRestoration = 
         }
         await new Promise(resolve => window.setTimeout(resolve, 900))
       }
-      if (current === generation.current) throw new Error('TIMEOUT')
+
     } catch {
       if (current === generation.current) setError(language === 'ru' ? 'Не удалось получить пробу. Попробуйте ещё раз; для HEIC можно сначала использовать конвертер.' : 'Preview failed. Try again; HEIC may need conversion first.')
     } finally {
       if (capability) void cancelJob(capability).catch(() => undefined)
-      if (current === generation.current) { active.current = null; setRunning(false); runningRef.current = false }
+      if (current === generation.current) { active.current = null; setWaiting(false); setRunning(false); runningRef.current = false }
     }
   }
   if (!file || scale === 1) return null
@@ -114,7 +121,7 @@ export function ModelExplorer({ file, model, scale, strength, faceRestoration = 
     <strong>{faceRestoration ? (language === 'ru' ? 'Проба дорисовки лица' : 'Preview face reconstruction') : (language === 'ru' ? 'Попробовать на фрагменте' : 'Try a small crop')}</strong>
     <p className="field-help">{faceRestoration ? (language === 'ru' ? 'Проба на уменьшенном фото целиком, чтобы лицо не обрезалось. На полном размере детали могут отличаться.' : 'Uses a small version of the whole photo to keep faces intact. Full-size details may differ.') : (language === 'ru' ? 'Нажмите на нужную область фото, выберите режим и сделайте пробу. Готовые варианты переключаются без повторной обработки.' : 'Click an area of the photo, choose a mode and preview it. Completed previews switch instantly.')}</p>
     {sourceUrl && <div className="crop-selector"><img src={sourceUrl} alt={language === 'ru' ? 'Выбрать фрагмент' : 'Choose a crop'} onClick={event => { if (running || faceRestoration) return; const r = event.currentTarget.getBoundingClientRect(); setCrop({ x: (event.clientX - r.left) / r.width, y: (event.clientY - r.top) / r.height }) }} />{!faceRestoration && <span style={{ left: `${crop.x * 100}%`, top: `${crop.y * 100}%` }}>+</span>}</div>}
-    <button className="preview-button" disabled={running || Boolean(selected)} onClick={() => void preview()}>{running ? (language === 'ru' ? 'Готовим пробу…' : 'Preparing preview…') : selected ? (language === 'ru' ? `Готово за ${selected.seconds} сек` : `Ready in ${selected.seconds} sec`) : (language === 'ru' ? 'Проба выбранного режима' : 'Preview selected mode')}</button>
+    <button className="preview-button" disabled={running || Boolean(selected)} onClick={() => void preview()}>{waiting ? (language === 'ru' ? 'Ждём свободное место…' : 'Waiting for capacity…') : running ? (language === 'ru' ? 'Готовим пробу…' : 'Preparing preview…') : selected ? (language === 'ru' ? `Готово за ${selected.seconds} сек` : `Ready in ${selected.seconds} sec`) : (language === 'ru' ? 'Проба выбранного режима' : 'Preview selected mode')}</button>
     {error && <p role="alert">{error}</p>}
     {selected?.noFace && <p className="field-help" role="status">{language === 'ru' ? 'На пробе лицо не распознано: показано улучшение без дорисовки лица. Попробуйте полный размер.' : 'No face detected in this preview: showing enhancement without face reconstruction. Try the full image.'}</p>}
     {selected && <ImageComparison before={selected.before} after={selected.url} language={language} />}

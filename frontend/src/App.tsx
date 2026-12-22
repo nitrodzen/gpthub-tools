@@ -1,8 +1,8 @@
 import { BatchPanel } from './BatchPanel'
-import { newQueue, running, runQueue, splitBatches, type Queue } from './batches'
+import { newQueue, running, runQueue, splitBatches, submitWhenReady, type Queue } from './batches'
 import QrTool from './QrTool'
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
-import { cancelJob, createJob, fetchResult, getJob, type Job, type JobCapability, type Operation } from './api'
+import { cancelJob, fetchResult, getJob, type Job, type JobCapability, type Operation } from './api'
 import { getCopy, type Language } from './i18n'
 import { ImageComparison, ModelExplorer, ModelPicker } from './ImageLab'
 
@@ -406,11 +406,13 @@ export default function App() {
   const [csvEncoding, setCsvEncoding] = useState<CsvEncoding>('auto')
   const [trackedJobs, setTrackedJobs] = useState<TrackedJobs>(readTrackedJobs)
   const [error, setError] = useState<FormError | null>(null)
-  const [submitting, setSubmitting] = useState(false)
-  const [submittingTab, setSubmittingTab] = useState<Tab | null>(null)
+  const [pending, setPending] = useState<Partial<Record<Tab, number>>>({})
+  const submitting = Object.keys(pending).length > 0
+  const isSubmittingHere = pending[tab] !== undefined
+  const waitUntil = pending[tab]
   const [cancelling, setCancelling] = useState(false)
   const [clock, setClock] = useState(Date.now())
-  const submittingRef = useRef(false)
+  const uploads = useRef<Partial<Record<Tab, AbortController>>>({})
   const trackedJobsRef = useRef<TrackedJobs>(trackedJobs)
   const tabRef = useRef<Tab>(tab)
   const previewFetchesRef = useRef(new Set<string>())
@@ -418,11 +420,10 @@ export default function App() {
   const initialFaviconRef = useRef<string | null>(null)
   const notifiedJobIdsRef = useRef(new Set<string>())
   const copy = getCopy(language)
-  const visibleTrackedJob = trackedJobs[tab]
+  const visibleTrackedJob = isSubmittingHere ? undefined : trackedJobs[tab]
   const visibleJob = visibleTrackedJob?.job || null
   const visibleBusy = Boolean(visibleTrackedJob && isRunning(visibleJob))
-  const busy = submitting || visibleBusy || queueActive
-  const isSubmittingHere = submitting && submittingTab === tab
+  const busy = isSubmittingHere || visibleBusy || queueActive
   const hasRunningJobs = submitting || Object.values(trackedJobs).some((entry) => entry && isRunning(entry.job))
   const completedJobs = Object.values(trackedJobs).filter((entry): entry is TrackedJob => Boolean(entry?.job?.status === 'succeeded'))
   const unreadReadyJobs = Object.values(trackedJobs).filter((entry): entry is TrackedJob => Boolean(entry?.job?.status === 'succeeded' && !entry.seen))
@@ -657,18 +658,19 @@ export default function App() {
   }, [tab, mode, documentAction, pdfAction])
 
   useEffect(() => {
-    if (!hasQueue) return
+    if (!hasQueue && !submitting) return
     const warn = (event: BeforeUnloadEvent) => {
       event.preventDefault()
       event.returnValue = true
     }
     window.addEventListener('beforeunload', warn)
     return () => window.removeEventListener('beforeunload', warn)
-  }, [hasQueue])
+  }, [hasQueue, submitting])
 
   useEffect(() => {
     const active = controllers.current
-    return () => Object.values(active).forEach(controller => controller.abort())
+    const pendingUploads = uploads.current
+    return () => [...Object.values(active), ...Object.values(pendingUploads)].forEach(controller => controller.abort())
   }, [])
 
   const startQueue = (target: Tab, plan: Queue) => {
@@ -683,16 +685,17 @@ export default function App() {
   }
 
   const submit = async () => {
-    if (submittingRef.current || busy) return
+    if (uploads.current[tab] || busy) return
     if (!files.length) return setError({ message: copy.noFiles })
     if (operation === 'pdf-merge' && files.length < 2) return setError({ message: copy.needTwoPdfs })
     const targetTab = tab
     const targetOperation = operation
     const sourceFiles = [...files]
     const targetScale = scale
-    submittingRef.current = true
-    setSubmitting(true)
-    setSubmittingTab(targetTab)
+    const upload = new AbortController()
+    uploads.current[targetTab] = upload
+    const updateWait = (until = 0) => setPending(previous => ({ ...previous, [targetTab]: until }))
+    updateWait()
     setError(null)
     const options: Record<string, unknown> = {}
     if (targetOperation === 'upscale' || targetOperation === 'image-enhance') Object.assign(options, { scale: targetScale, model, strength, faceRestoration, format, quality })
@@ -737,7 +740,8 @@ export default function App() {
       }
       const started = Date.now()
       setClock(started)
-      const created = await createJob(targetOperation, sourceFiles, options)
+      const created = await submitWhenReady(targetOperation, sourceFiles, options, upload.signal, updateWait)
+      if (!created) return
       setQueues(previous => {
         if (!previous[targetTab]) return previous
         const next = { ...previous }
@@ -771,9 +775,12 @@ export default function App() {
       const problem = caught as Error & { code?: string }
       setError({ message: problem.message, code: problem.code })
     } finally {
-      submittingRef.current = false
-      setSubmitting(false)
-      setSubmittingTab(null)
+      delete uploads.current[targetTab]
+      setPending(previous => {
+        const next = { ...previous }
+        delete next[targetTab]
+        return next
+      })
     }
   }
 
@@ -966,7 +973,13 @@ export default function App() {
             </div>
           </div>
 
-          {(isSubmittingHere || visibleBusy || visibleJob || localizedError) && <div className={`job-panel ${visibleJob?.status === 'succeeded' ? 'success' : localizedError ? 'failure' : ''}`}>
+          {waitUntil ? <div className="job-panel">
+            <div className="job-copy">
+              <strong role="status">{copy.capacityWait}{new Date(waitUntil).toLocaleTimeString(language)}</strong>
+              <small>{copy.keepOpen}</small>
+            </div>
+            <button className="cancel-button" onClick={() => uploads.current[tab]?.abort()}>{copy.cancel}</button>
+          </div> : (isSubmittingHere || visibleBusy || visibleJob || localizedError) && <div className={`job-panel ${visibleJob?.status === 'succeeded' ? 'success' : localizedError ? 'failure' : ''}`}>
             {localizedError ? <><span className="status-icon">!</span><div><strong>{copy.failed}</strong><p>{localizedError}</p></div><div className="job-actions">{visibleTrackedJob && isRunning(visibleJob) ? <button className="cancel-button" onClick={() => void cancel()} disabled={cancelling}>{cancelling ? copy.cancelling : copy.cancel}</button> : null}</div></> : <><span className="status-icon">{visibleJob?.status === 'succeeded' ? '✓' : '···'}</span><div className="job-copy"><strong>{visibleJob?.status === 'succeeded' ? copy.ready : cancelling ? copy.cancelling : isSubmittingHere ? copy.uploading : visibleJob?.status === 'running' ? copy.running : copy.queued}</strong><div className="progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progressPercent}><span style={{ width: `${progressPercent}%` }} /></div>{progressMeta && <small className="progress-meta">{progressMeta}</small>}{visibleJob?.resultName && <small>{visibleJob.resultName}</small>}{localizedWarnings.length > 0 && <div className="job-warnings" role="status" aria-label={copy.warningsTitle}><small className="job-warnings-title">{copy.warningsTitle}</small><ul>{localizedWarnings.map((warning, index) => <li key={`${warning}-${index}`}><span aria-hidden="true">!</span>{warning}</li>)}</ul></div>}</div><div className="job-actions">{visibleJob?.status === 'succeeded' ? <button className="download-button is-ready" onClick={() => void download()}>{copy.download} ↓</button> : visibleTrackedJob ? <button className="cancel-button" onClick={() => void cancel()} disabled={cancelling}>{cancelling ? copy.cancelling : copy.cancel}</button> : null}</div></>}
           </div>}
 

@@ -54,6 +54,7 @@ const copy = {
     processing: 'Обрабатываем файлы',
     uploading: 'Загружаем и проверяем файл',
     queued: 'Задание в очереди',
+    capacityWait: 'Сервис занят. Повторим попытку автоматически в ',
     running: 'Обработка на сервере',
     remaining: 'осталось примерно',
     elapsed: 'прошло',
@@ -130,7 +131,7 @@ const copy = {
     errors: {
       PDF_NO_TEXT_LAYER: 'В документе не найден текстовый слой. Конвертация скана в Word пока не поддерживается.',
       PDF_PASSWORD_PROTECTED: 'PDF защищён паролем. Снимите защиту и повторите попытку.',
-      RATE_LIMITED: 'Достигнут часовой лимит обработки. Попробуйте позже.',
+      RATE_LIMITED: 'Сервис занят. Повторите попытку через несколько секунд.',
       ACTIVE_JOB_EXISTS: 'С этого адреса уже выполняются три задания. Дождитесь завершения одного из них.',
       MALWARE_DETECTED: 'Файл не прошёл проверку безопасности.',
       SCANNER_UNAVAILABLE: 'Проверка файлов временно недоступна. Попробуйте позже.',
@@ -200,6 +201,7 @@ const copy = {
     processing: 'Processing files',
     uploading: 'Uploading and checking the file',
     queued: 'Job is queued',
+    capacityWait: 'Service busy. Retrying automatically at ',
     running: 'Processing on the server',
     remaining: 'about',
     elapsed: 'elapsed',
@@ -276,7 +278,7 @@ const copy = {
     errors: {
       PDF_NO_TEXT_LAYER: 'No text layer was found. Converting scanned PDFs to Word is not supported yet.',
       PDF_PASSWORD_PROTECTED: 'The PDF is password-protected. Remove protection and try again.',
-      RATE_LIMITED: 'The hourly processing limit has been reached. Try again later.',
+      RATE_LIMITED: 'Service busy. Try again in a few seconds.',
       ACTIVE_JOB_EXISTS: 'Three jobs from this address are already running. Wait for one to finish.',
       MALWARE_DETECTED: 'The file did not pass the security scan.',
       SCANNER_UNAVAILABLE: 'File scanning is temporarily unavailable. Try again later.',

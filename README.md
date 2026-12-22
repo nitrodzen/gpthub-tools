@@ -14,7 +14,8 @@ Public, bilingual file tools for [tools.gpthub.ru](https://tools.gpthub.ru): ima
 - Merge and split PDFs, create PDFs from images, and render PDF pages to PNG, JPEG, or WebP.
 - Select files once. The browser sends consecutive batches of up to 20 files or 249 MiB, keeping settings and order. Keep the tab open until you save the results. Closing it discards pending uploads and browser-held results. Server results expire after an hour.
 - Each batch can be saved separately. For smaller outputs the browser can combine them into one ZIP grouped by batch, or one PDF for merge and images-to-PDF. Joining is limited to 128 MiB of input to bound memory use.
-- Image, Office and PDF conversions have no hourly file quota. Batches run sequentially, with up to three active jobs per address across tools. OCR retains its 60-file hourly quota, AI image processing has 20 files per hour and previews have 80 requests per hour. The queue waits for available quota and skips successful batches on resume.
+- No tool has an hourly file quota. Two workers serve each of the AI and local queues. The API accepts up to six jobs per queue including running jobs and pending uploads. When busy, the browser checks capacity again before uploading. Keep the tab open while waiting.
+- Abuse controls allow up to three active jobs per address across tools and at most 12 upload starts per address in 10 seconds. A shared 420 MiB multipart budget and a free disk reserve protect temporary storage. Existing upload, page, image and execution limits apply to each job.
 - Keep one task per top-level tool while switching tabs or reloading the page; only short-lived job metadata and its capability token are kept in the browser, never the uploaded file.
 - Export privacy-preserving operational and product metrics through a protected API. See [the metrics guide](docs/METRICS.md).
 

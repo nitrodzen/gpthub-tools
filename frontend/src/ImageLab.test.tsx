@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { ImageComparison, ModelExplorer } from './ImageLab'
 
-const api = vi.hoisted(() => ({ createJob: vi.fn(), getJob: vi.fn(), fetchResult: vi.fn(), cancelJob: vi.fn() }))
+const api = vi.hoisted(() => ({ batchWait: vi.fn().mockResolvedValue(0), createJob: vi.fn(), getJob: vi.fn(), fetchResult: vi.fn(), cancelJob: vi.fn() }))
 vi.mock('./api', () => api)
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
 

@@ -39,7 +39,7 @@ OCR is in Converter → Documents → Scan / photo → text. Tesseract recognize
 
 ## API compatibility
 
-Existing operations, job creation/status/download/cancellation, capability headers and `/api/metrics` remain available. Additive operation names are `upscale-preview`, `image-enhance`, `image-pipeline` and `ocr`; these appear in the existing metrics operation breakdown. Preview requests have their own hourly rate bucket and accept one image no larger than 192 pixels on either side.
+Existing operations, job creation/status/download/cancellation, capability headers and `/api/metrics` remain available. Additive operation names are `upscale-preview`, `image-enhance`, `image-pipeline` and `ocr`; these appear in the existing metrics operation breakdown. Previews share the AI queue and short burst controls. Each request accepts one image up to 192 pixels on either side, or 256 pixels when face restoration is enabled.
 
 `upscale` additionally accepts `model` (`standard`, `photo`, `web-photo`, `detail`, `illustration`) and `strength` (0–100). The photo model requires 2×. Background options accept `backgroundPreset` (`fast`, `quality`, `portrait`). OCR accepts `format` (`docx`, `txt`, `pdf`) and `language` (`rus+eng`, `rus`, `eng`). Existing defaults and full-job rate limits remain compatible.
 

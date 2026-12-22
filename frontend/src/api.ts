@@ -75,8 +75,8 @@ export async function cancelJob(capability: JobCapability) {
   if (!response.ok) throw await parseError(response)
 }
 
-export async function batchWait(operation: Operation, units: number) {
-  const response = await fetch(`/api/batch-wait/${operation}?units=${units}`, { cache: 'no-store' })
+export async function batchWait(operation: Operation, units: number, size: number) {
+  const response = await fetch(`/api/batch-wait/${operation}?units=${units}&size=${size}`, { cache: 'no-store' })
   if (!response.ok) throw await parseError(response)
   return (await response.json() as { retryAfterSeconds: number }).retryAfterSeconds
 }

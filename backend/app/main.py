@@ -4,11 +4,9 @@ import asyncio
 import hmac
 import json
 import logging
-import math
 import os
 import shutil
 import sqlite3
-import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
@@ -17,15 +15,16 @@ from typing import Annotated
 
 from arq import create_pool
 from arq.connections import RedisSettings
-from fastapi import FastAPI, File, Form, Header, Query, Request, UploadFile
+from fastapi import APIRouter, FastAPI, File, Form, Header, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from redis.asyncio import Redis
 
+from .admission import UploadRoute, admission_wait, client_hash, queue_name
 from .config import settings
 from .image_options import validate_image_options
 from .metrics import metrics
-from .models import AI_OPERATIONS, ErrorCode, JobCreated, JobFailure, JobStatus, JobView, Operation
+from .models import ErrorCode, JobCreated, JobFailure, JobStatus, JobView, Operation
 from .security import (
     IMAGE_EXTENSIONS,
     allowed_extensions,
@@ -40,7 +39,6 @@ from .storage import (
     create_job_record,
     delete_job_directory,
     get_job_record,
-    ip_digest,
     new_capability,
     record_to_view,
     release_active_job,
@@ -95,7 +93,10 @@ async def job_failure_handler(_: Request, exc: JobFailure) -> JSONResponse:
         ErrorCode.SCANNER_UNAVAILABLE: 503,
         ErrorCode.UPSTREAM_ERROR: 502,
     }.get(exc.code, 400)
-    return error_response(exc.code, exc.message, status, exc.details)
+    response = error_response(exc.code, exc.message, status, exc.details)
+    if exc.code in {ErrorCode.RATE_LIMITED, ErrorCode.ACTIVE_JOB_EXISTS}:
+        response.headers["Retry-After"] = str((exc.details or {}).get("retryAfterSeconds", 4))
+    return response
 
 
 @app.exception_handler(RequestValidationError)
@@ -105,75 +106,15 @@ async def validation_handler(_: Request, exc: RequestValidationError) -> JSONRes
     )
 
 
-def client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for", "").split(",", 1)[0].strip()
-    if forwarded:
-        return forwarded
-    return request.client.host if request.client else "unknown"
-
-
-RATE_WINDOW = 3600
-# Keep new operations metered until their workload has been reviewed.
-UNMETERED_CONVERSIONS = {
-    Operation.IMAGE_CONVERT,
-    Operation.DOCUMENT_CONVERT,
-    Operation.WORD_TO_EXCEL,
-    Operation.EXCEL_TO_WORD,
-    Operation.PDF_MERGE,
-    Operation.PDF_SPLIT,
-    Operation.IMAGES_TO_PDF,
-    Operation.PDF_TO_IMAGES,
-}
-
-
-def rate_bucket(ip_hash: str, operation: Operation) -> tuple[str, int] | None:
-    if operation in UNMETERED_CONVERSIONS:
-        return None
-    if operation is Operation.UPSCALE_PREVIEW:
-        return f"rate:preview:{ip_hash}", 80
-    if operation in AI_OPERATIONS:
-        return f"rate:ai:{ip_hash}", 20
-    return f"rate:local:{ip_hash}", 60
-
-
-async def batch_delay(redis: Redis, key: str, limit: int, units: int) -> int:
-    # Each sorted-set entry represents one file. Count back from the newest
-    # to find the last slot that must expire before this entire batch fits.
-    rank = units - limit - 1
-    entry = await redis.zrange(key, rank, rank, withscores=True)
-    if not entry:
-        return 0
-    return max(0, math.ceil(entry[0][1] + RATE_WINDOW - time.time()))
-
-
 @app.get("/api/batch-wait/{operation}")
 async def batch_wait(
     request: Request,
     operation: Operation,
     units: Annotated[int, Query(ge=1, le=settings.max_files)],
+    size: Annotated[int, Query(ge=0, le=settings.max_job_bytes)] = 0,
 ) -> JSONResponse:
-    bucket = rate_bucket(ip_digest(client_ip(request)), operation)
-    delay = await batch_delay(request.app.state.redis, *bucket, units) if bucket else 0
+    delay = await admission_wait(request.app.state.redis, operation, client_hash(request), size)
     return JSONResponse({"retryAfterSeconds": delay}, headers={"Cache-Control": "no-store"})
-
-
-async def consume_rate(redis: Redis, ip_hash: str, operation: Operation, units: int) -> None:
-    bucket = rate_bucket(ip_hash, operation)
-    if bucket is None:
-        return
-    key, limit = bucket
-    now = time.time()
-    await redis.zremrangebyscore(key, 0, now - RATE_WINDOW)
-    delay = await batch_delay(redis, key, limit, units)
-    if delay:
-        raise JobFailure(
-            ErrorCode.RATE_LIMITED,
-            "The hourly processing limit has been reached",
-            details={"retryAfterSeconds": delay},
-        )
-    mapping = {f"{now}:{uuid.uuid4().hex}": now for _ in range(units)}
-    await redis.zadd(key, mapping)
-    await redis.expire(key, RATE_WINDOW + 60)
 
 
 def sanitize_original(name: str | None, extension: str) -> str:
@@ -312,7 +253,10 @@ async def get_metrics(
     return JSONResponse(content=payload, headers=headers)
 
 
-@app.post("/api/jobs/{operation}", response_model=JobCreated, status_code=202)
+uploads = APIRouter(route_class=UploadRoute)
+
+
+@uploads.post("/api/jobs/{operation}", response_model=JobCreated, status_code=202)
 async def create_job(
     request: Request,
     operation: Operation,
@@ -358,7 +302,7 @@ async def create_job(
         )
         raise
 
-    ip_hash = ip_digest(client_ip(request))
+    ip_hash = client_hash(request)
     job_id, token = new_capability()
     if not await reserve_active_job(redis, ip_hash, job_id):
         await metrics.record_rejected(
@@ -368,13 +312,14 @@ async def create_job(
             error_code=ErrorCode.ACTIVE_JOB_EXISTS.value,
         )
         raise JobFailure(
-            ErrorCode.ACTIVE_JOB_EXISTS, "Maximum concurrent jobs reached for this address"
+            ErrorCode.ACTIVE_JOB_EXISTS,
+            "Maximum concurrent jobs reached for this address",
+            details={"retryAfterSeconds": 4},
         )
     stored: list[dict] = []
     total = 0
     metrics_accepted = False
     try:
-        await consume_rate(redis, ip_hash, operation, len(files))
         root = create_job_directory(job_id)
         allowed = allowed_extensions(operation)
         for upload in files:
@@ -470,11 +415,10 @@ async def create_job(
             input_bytes=total,
         )
         metrics_accepted = True
-        queue_name = "ai" if operation in AI_OPERATIONS else "local"
         queued = await request.app.state.queue.enqueue_job(
             "run_operation",
             job_id,
-            _queue_name=queue_name,
+            _queue_name=queue_name(operation),
             _job_id=job_id,
         )
         if queued is None:
@@ -522,6 +466,9 @@ async def create_job(
     finally:
         for upload in files:
             await upload.close()
+
+
+app.include_router(uploads)
 
 
 async def authorized_job(redis: Redis, job_id: str, token: str) -> dict[str, str]:

@@ -16,8 +16,23 @@ vi.mock('./api', () => apiMocks)
 describe('App', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    apiMocks.batchWait.mockResolvedValue(0)
     localStorage.clear()
     window.history.replaceState({}, '', '/upscale')
+  })
+
+  it('waits before uploading a single file and lets the user cancel', async () => {
+    window.history.replaceState({}, '', '/convert/images')
+    apiMocks.batchWait.mockResolvedValueOnce(5)
+    const { container } = render(<App />)
+    const file = new File(['test'], 'one.png', { type: 'image/png' })
+    fireEvent.change(container.querySelector('input[type="file"]')!, { target: { files: [file] } })
+    fireEvent.click(screen.getByRole('button', { name: 'Начать обработку' }))
+    expect(await screen.findByText(/Сервис занят/)).toBeInTheDocument()
+    expect(apiMocks.batchWait).toHaveBeenCalledWith('image-convert', 1, 4)
+    fireEvent.click(screen.getByRole('button', { name: getCopy('ru').cancel }))
+    await waitFor(() => expect(screen.queryByText(/Сервис занят/)).not.toBeInTheDocument())
+    expect(apiMocks.createJob).not.toHaveBeenCalled()
   })
 
   it('retains every file and downloads the first result before sending the next batch', async () => {

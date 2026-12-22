@@ -1,94 +1,84 @@
-import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
-from app import main
-from app.models import ErrorCode, JobFailure, Operation
+from app import admission, main
+from app.models import AI_OPERATIONS, Operation
 
 
-@pytest.mark.parametrize(
-    ("count", "units", "wait"),
-    [(0, 20, 0), (40, 20, 0), (41, 20, 10), (60, 20, 29), (60, 1, 10)],
-)
-async def test_batch_wait(monkeypatch, count, units, wait):
-    monkeypatch.setattr(main.time, "time", lambda: 3600.25)
-    redis = AsyncMock()
-    scores = list(range(10, 10 + count))
-
-    async def zrange(key, start, end, withscores):
-        assert key == "rate:local:user" and start == end and withscores
-        return [("file", scores[start])] if -len(scores) <= start < 0 else []
-
-    redis.zrange.side_effect = zrange
-    assert await main.batch_delay(redis, "rate:local:user", 60, units) == wait
-    redis.zadd.assert_not_called()
-
-
-async def test_ai_rate_wait_and_expiry(monkeypatch):
-    redis = AsyncMock()
-    monkeypatch.setattr(main.time, "time", lambda: 3700.1)
-    redis.zrange.return_value = [("file", 101.5)]
-    with pytest.raises(JobFailure) as failure:
-        await main.consume_rate(redis, "user", Operation.UPSCALE, 20)
-    assert failure.value.code == ErrorCode.RATE_LIMITED
-    assert failure.value.details == {"retryAfterSeconds": 2}
-    redis.zrange.assert_awaited_once_with("rate:ai:user", -1, -1, withscores=True)
-    redis.zadd.assert_not_called()
-    monkeypatch.setattr(main.time, "time", lambda: 3701.5)
-    await main.consume_rate(redis, "user", Operation.UPSCALE, 20)
-    assert len(redis.zadd.await_args.args[1]) == 20
-
-
-@pytest.mark.parametrize(
-    "operation",
-    [
-        Operation.IMAGE_CONVERT,
-        Operation.DOCUMENT_CONVERT,
-        Operation.WORD_TO_EXCEL,
-        Operation.EXCEL_TO_WORD,
-        Operation.PDF_MERGE,
-        Operation.PDF_SPLIT,
-        Operation.IMAGES_TO_PDF,
-        Operation.PDF_TO_IMAGES,
-    ],
-)
-async def test_conversions_skip_both_quota_checks(operation):
-    redis = AsyncMock()
-    request = SimpleNamespace(
-        headers={}, client=None, app=SimpleNamespace(state=SimpleNamespace(redis=redis))
+@pytest.fixture
+def redis(monkeypatch):
+    client = AsyncMock()
+    client.eval.return_value = 0
+    monkeypatch.setattr(main.app.state, "redis", client, raising=False)
+    monkeypatch.setattr(
+        admission.shutil, "disk_usage", lambda _: SimpleNamespace(free=100 * 1024**3)
     )
-    for _ in range(4):
-        response = await main.batch_wait(request, operation, 20)
-        assert json.loads(response.body) == {"retryAfterSeconds": 0}
-        await main.consume_rate(redis, "user", operation, 20)
-    assert not redis.mock_calls
+    return client
 
 
-@pytest.mark.parametrize(
-    ("operation", "bucket", "limit"),
-    [
-        (Operation.OCR, "local", 60),
-        (Operation.UPSCALE_PREVIEW, "preview", 80),
-        (Operation.UPSCALE, "ai", 20),
-        (Operation.IMAGE_ENHANCE, "ai", 20),
-        (Operation.IMAGE_PIPELINE, "ai", 20),
-        (Operation.REMOVE_BACKGROUND, "ai", 20),
-    ],
-)
-async def test_metered_tools_still_wait(monkeypatch, operation, bucket, limit):
-    monkeypatch.setattr(main.time, "time", lambda: 102.0)
-    monkeypatch.setattr(main, "ip_digest", lambda ip: "user")
-    redis = AsyncMock()
-    redis.zrange.return_value = [("file", 100.0)]
-    request = SimpleNamespace(
-        headers={}, client=None, app=SimpleNamespace(state=SimpleNamespace(redis=redis))
-    )
-    response = await main.batch_wait(request, operation, 1)
-    assert json.loads(response.body) == {"retryAfterSeconds": 3598}
-    redis.zrange.assert_awaited_once_with(f"rate:{bucket}:user", -limit, -limit, withscores=True)
-    with pytest.raises(JobFailure) as failure:
-        await main.consume_rate(redis, "user", operation, 1)
-    assert failure.value.code == ErrorCode.RATE_LIMITED
+@pytest.fixture
+async def api(redis):
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+    ) as client:
+        yield client
+
+
+@pytest.mark.parametrize("operation", list(Operation))
+async def test_probes_use_queue_capacity_not_file_counts(api, redis, operation):
+    lane = "ai" if operation in AI_OPERATIONS else "local"
+    for count in (1, 20, 20, 20, 20):
+        response = await api.get(f"/api/batch-wait/{operation.value}?units={count}&size=4096")
+        assert response.json() == {"retryAfterSeconds": 0}
+        args = redis.eval.await_args.args
+        assert args[2:4] == (lane, f"uploads:{lane}")
+        assert args[-4:-1] == (4096, admission.UPLOAD_BUDGET, "")
+        assert not any(str(arg).startswith("rate:") for arg in args)
     redis.zadd.assert_not_called()
+
+
+async def test_busy_rejects_before_reading_upload(api, redis):
+    redis.eval.return_value = 5
+    response = await api.get("/api/batch-wait/upscale?units=2")
+    assert response.json() == {"retryAfterSeconds": 5}
+
+    async def unread_body():
+        pytest.fail("busy upload must not be read")
+        yield b"body"
+
+    response = await api.post(
+        "/api/jobs/upscale",
+        headers={"content-type": "multipart/form-data; boundary=example"},
+        content=unread_body(),
+    )
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "5"
+    assert response.json()["error"]["details"] == {"retryAfterSeconds": 5}
+    assert redis.eval.await_args.args[-2]
+    redis.zrem.assert_not_called()
+
+
+async def test_capacity_is_released_on_validation_error(api, redis):
+    response = await api.post("/api/jobs/ocr", content=b"")
+    assert response.status_code == 422
+    token = redis.eval.await_args.args[-2]
+    redis.zrem.assert_awaited_once_with("uploads:local", token)
+
+
+async def test_low_disk_waits_without_allocating(api, redis, monkeypatch):
+    monkeypatch.setattr(admission.shutil, "disk_usage", lambda _: SimpleNamespace(free=1))
+    response = await api.get("/api/batch-wait/image-convert?units=1")
+    assert response.json()["retryAfterSeconds"] == 30
+    redis.eval.assert_not_called()
+
+
+def test_public_proxy_address_is_stable():
+    def client(chain):
+        return admission.client_hash(SimpleNamespace(headers={"x-forwarded-for": chain}))
+
+    expected = client("192.0.2.1, 127.0.0.1")
+    assert client("192.0.2.8, 192.0.2.1, 127.0.0.1") == expected
+    assert client("192.0.2.2, 127.0.0.1") != expected

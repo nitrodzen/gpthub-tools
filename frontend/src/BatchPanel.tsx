@@ -36,7 +36,7 @@ export function BatchPanel({ queue, language, stop, retry }: Props) {
     upload: copy.uploading,
     process: copy.running,
     download: ru ? 'Получаем результат' : 'Fetching result',
-    wait: ru ? 'Часовой лимит. Продолжим автоматически в ' + time : 'Hourly limit. Resuming at ' + time,
+    wait: copy.capacityWait + time,
     failed: ru ? 'Не все партии обработаны' : 'Some batches failed',
     stopped: ru ? 'Очередь остановлена' : 'Queue stopped',
     done: copy.ready,
