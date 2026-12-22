@@ -34,7 +34,9 @@ local kind = redis.call('TYPE', active)['ok']
 if kind == 'zset' and redis.call('ZCOUNT', active, now, '+inf') >= per_ip then
     return 4
 end
-if redis.call('ZCARD', KEYS[1]) + redis.call('ZCARD', own) >= capacity then
+redis.call('ZREMRANGEBYSCORE', KEYS[6], '-inf', now)
+local queued = redis.call('ZCARD', KEYS[1]) + redis.call('ZCARD', KEYS[6])
+if queued + redis.call('ZCARD', own) >= capacity then
     return 5
 end
 local used, uploading = 0, 0
@@ -79,12 +81,13 @@ async def admission_wait(
     return int(
         await redis.eval(
             _ADMIT,
-            5,
+            6,
             lane,
             f"uploads:{lane}",
             f"uploads:{other}",
             active_jobs_key(ip_hash),
             f"starts:{ip_hash}",
+            f"followups:{lane}",
             time.time(),
             QUEUE_CAPACITY,
             settings.max_active_jobs_per_ip,

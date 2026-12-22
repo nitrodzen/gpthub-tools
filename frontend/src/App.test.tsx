@@ -35,7 +35,7 @@ describe('App', () => {
     expect(apiMocks.createJob).not.toHaveBeenCalled()
   })
 
-  it('retains every file and downloads the first result before sending the next batch', async () => {
+  it('sends every batch with its predecessor before downloading results', async () => {
     window.history.replaceState({}, '', '/convert/pdf')
     apiMocks.batchWait.mockResolvedValue(0)
     apiMocks.createJob.mockResolvedValueOnce({ jobId: 'one' }).mockResolvedValueOnce({ jobId: 'two' })
@@ -52,7 +52,8 @@ describe('App', () => {
     expect(screen.getByText('doc-21.pdf')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Начать обработку' }))
     await waitFor(() => expect(apiMocks.fetchResult).toHaveBeenCalledTimes(1))
-    expect(apiMocks.createJob).toHaveBeenCalledTimes(1)
+    expect(apiMocks.createJob).toHaveBeenCalledTimes(2)
+    expect(apiMocks.createJob.mock.calls[1][3]).toEqual({ jobId: 'one' })
     finish(new Blob())
     expect(await screen.findByText(/Скачать всё в ZIP/)).toBeInTheDocument()
     expect(apiMocks.createJob.mock.calls.map(call => call[1])).toEqual([files.slice(0, 20), files.slice(20)])

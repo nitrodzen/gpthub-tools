@@ -1,5 +1,7 @@
-import { BatchPanel } from './BatchPanel'
-import { newQueue, running, runQueue, splitBatches, submitWhenReady, type Queue } from './batches'
+import { Results } from './Results'
+import { forget, preference, receipts, recordStatus, remember, store, type Receipt } from './resultHistory'
+import { BatchPanel, save } from './BatchPanel'
+import { canLeave, newQueue, running, runQueue, splitBatches, submitWhenReady, type Queue } from './batches'
 import QrTool from './QrTool'
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { cancelJob, fetchResult, getJob, type Job, type JobCapability, type Operation } from './api'
@@ -16,6 +18,7 @@ type Theme = 'light' | 'dark'
 type FormError = { message: string; code?: string }
 type TrackedJob = {
   capability: JobCapability
+  receipt?: Receipt
   tab: Tab
   operation: Operation
   sourceFiles: File[]
@@ -69,13 +72,17 @@ function isRunning(job: Job | null) {
 
 function readTrackedJobs(): TrackedJobs {
   try {
-    const stored = JSON.parse(localStorage.getItem(TRACKED_JOBS_STORAGE_KEY) || '{}') as Record<string, Partial<TrackedJob>>
+    const stored = JSON.parse(preference(TRACKED_JOBS_STORAGE_KEY) || '{}') as Record<string, Partial<TrackedJob>>
     const restored: TrackedJobs = {}
     for (const tab of ['upscale', 'remove', 'studio', 'convert', 'qr'] as Tab[]) {
       const entry = stored[tab]
-      if (!entry?.capability?.jobId || !entry.capability.token || !entry.operation || Date.parse(entry.capability.expiresAt || '') <= Date.now()) continue
+      if (!entry?.capability?.jobId || !entry.capability.token || !entry.operation || Date.parse(entry.job?.expiresAt || entry.capability.expiresAt || '') <= Date.now()) continue
       restored[tab] = {
         capability: entry.capability,
+        receipt: entry.receipt || {
+          group: entry.capability.jobId, created: entry.submittedAt || Date.now(), operation: entry.operation,
+          first: 1, total: entry.fileCount || 1, count: entry.fileCount || 1, capability: entry.capability,
+        },
         tab,
         operation: entry.operation,
         sourceFiles: [],
@@ -375,11 +382,11 @@ export default function App() {
   const controllers = useRef<Partial<Record<Tab, AbortController>>>({})
   const queue = queues[tab]
   const queueActive = running(queue)
-  const hasQueue = Object.values(queues).some(running)
+  const hasQueue = Object.values(queues).some(item => item && running(item) && !canLeave(item))
   const [batchKey, setBatchKey] = useState(0)
-  const [language, setLanguage] = useState<Language>(() => (localStorage.getItem('gpthub-language') as Language) || 'ru')
+  const [language, setLanguage] = useState<Language>(() => (preference('gpthub-language') as Language) || 'ru')
   const [theme, setTheme] = useState<Theme>(() => {
-    const saved = localStorage.getItem('gpthub-theme') as Theme | null
+    const saved = preference('gpthub-theme') as Theme | null
     return saved || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
   })
   const [format, setFormat] = useState('webp')
@@ -461,6 +468,18 @@ export default function App() {
   }, [])
   useEffect(() => () => { if (originalUrl) URL.revokeObjectURL(originalUrl) }, [originalUrl])
   useEffect(() => { trackedJobsRef.current = trackedJobs }, [trackedJobs])
+  useEffect(() => {
+    // Migrate the most recent jobs from older versions without storing inputs.
+    const known = new Set(receipts().map(item => item.capability.jobId))
+    for (const entry of Object.values(trackedJobsRef.current)) {
+      if (!entry || known.has(entry.capability.jobId) || entry.job?.status === 'cancelled') continue
+      remember({
+        group: entry.capability.jobId, created: entry.submittedAt, operation: entry.operation,
+        first: 1, total: entry.fileCount, count: entry.fileCount,
+        capability: { ...entry.capability, expiresAt: entry.job?.expiresAt || entry.capability.expiresAt },
+      })
+    }
+  }, [])
   useEffect(() => { tabRef.current = tab }, [tab])
   useEffect(() => {
     const persisted = Object.fromEntries(Object.entries(trackedJobs).map(([jobTab, entry]) => [jobTab, {
@@ -469,15 +488,15 @@ export default function App() {
       resultUrl: null,
       previewLoading: false,
     }]))
-    localStorage.setItem(TRACKED_JOBS_STORAGE_KEY, JSON.stringify(persisted))
+    store(TRACKED_JOBS_STORAGE_KEY, JSON.stringify(persisted))
   }, [trackedJobs])
   useEffect(() => () => {
     Object.values(trackedJobsRef.current).forEach((entry) => {
       if (entry?.resultUrl) URL.revokeObjectURL(entry.resultUrl)
     })
   }, [])
-  useEffect(() => { document.documentElement.dataset.theme = theme; localStorage.setItem('gpthub-theme', theme) }, [theme])
-  useEffect(() => { document.documentElement.lang = language; localStorage.setItem('gpthub-language', language) }, [language])
+  useEffect(() => { document.documentElement.dataset.theme = theme; store('gpthub-theme', theme) }, [theme])
+  useEffect(() => { document.documentElement.lang = language; store('gpthub-language', language) }, [language])
   useEffect(() => {
     initialFaviconRef.current = document.querySelector<HTMLLinkElement>('link[rel~="icon"]')?.getAttribute('href') || '/favicon.svg'
     return () => {
@@ -527,6 +546,7 @@ export default function App() {
         try {
           const current = shouldPollStatus ? await getJob(entry.capability) : entry.job!
           if (stopped) return
+          if (entry.receipt && current) recordStatus(entry.receipt, current)
           const isCurrentTab = jobTab === tabRef.current
           if (current.status === 'succeeded' && shouldLoadPreview) {
             previewFetchesRef.current.add(entry.capability.jobId)
@@ -564,6 +584,16 @@ export default function App() {
           })
         } catch (caught) {
           const problem = caught as Error & { code?: string }
+          if (['JOB_NOT_FOUND', 'FORBIDDEN'].includes(problem.code || '')) {
+            if (entry.receipt) forget(entry.receipt)
+            setTrackedJobs(jobs => {
+              if (jobs[jobTab]?.capability.jobId !== entry.capability.jobId) return jobs
+              const next = { ...jobs }
+              delete next[jobTab]
+              return next
+            })
+            return
+          }
           setTrackedJobs((jobs) => {
             const latest = jobs[jobTab]
             return !latest || latest.capability.jobId !== entry.capability.jobId ? jobs : { ...jobs, [jobTab]: { ...latest, error: { message: problem.message, code: problem.code } } }
@@ -670,7 +700,7 @@ export default function App() {
   useEffect(() => {
     const active = controllers.current
     const pendingUploads = uploads.current
-    return () => [...Object.values(active), ...Object.values(pendingUploads)].forEach(controller => controller.abort())
+    return () => [...Object.values(active), ...Object.values(pendingUploads)].forEach(controller => controller.abort('detach'))
   }, [])
 
   const startQueue = (target: Tab, plan: Queue) => {
@@ -742,6 +772,11 @@ export default function App() {
       setClock(started)
       const created = await submitWhenReady(targetOperation, sourceFiles, options, upload.signal, updateWait)
       if (!created) return
+      const item: Receipt = {
+        group: created.jobId, created: started, operation: targetOperation,
+        first: 1, count: sourceFiles.length, total: sourceFiles.length, capability: created,
+      }
+      const receipt = remember(item) ? item : undefined
       setQueues(previous => {
         if (!previous[targetTab]) return previous
         const next = { ...previous }
@@ -755,6 +790,7 @@ export default function App() {
           ...jobs,
           [targetTab]: {
             capability: created,
+            receipt,
             tab: targetTab,
             operation: targetOperation,
             sourceFiles,
@@ -784,15 +820,42 @@ export default function App() {
     }
   }
 
+  useEffect(() => {
+    const expire = () => setTrackedJobs(jobs => {
+      const next = { ...jobs }
+      let changed = false
+      for (const entry of Object.values(jobs)) {
+        if (!entry?.job || isRunning(entry.job) || !(Date.parse(entry.job.expiresAt) <= Date.now())) continue
+        if (entry.resultUrl) URL.revokeObjectURL(entry.resultUrl)
+        delete next[entry.tab]
+        changed = true
+      }
+      return changed ? next : jobs
+    })
+    const timer = window.setInterval(expire, 30000)
+    return () => window.clearInterval(timer)
+  }, [])
+
   const download = async () => {
     if (!visibleTrackedJob || !visibleJob) return
-    const blob = await fetchResult(visibleTrackedJob.capability)
-    const url = URL.createObjectURL(blob)
-    const anchor = document.createElement('a')
-    anchor.href = url
-    anchor.download = visibleJob.resultName || 'result'
-    anchor.click()
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    try {
+      const blob = await fetchResult(visibleTrackedJob.capability)
+      save({ blob, name: visibleJob.resultName || 'result' })
+    } catch (caught) {
+      const code = (caught as { code?: string }).code
+      if (code === 'JOB_NOT_FOUND' || code === 'FORBIDDEN') {
+        if (visibleTrackedJob.receipt) forget(visibleTrackedJob.receipt)
+        setTrackedJobs(jobs => {
+          if (jobs[tab]?.capability.jobId !== visibleTrackedJob.capability.jobId) return jobs
+          const next = { ...jobs }
+          delete next[tab]
+          return next
+        })
+        setError({ message: language === 'ru' ? 'Время хранения результата истекло.' : 'The result has expired.' })
+      } else {
+        window.alert(language === 'ru' ? 'Не удалось скачать результат. Попробуйте ещё раз.' : 'Download failed. Please try again.')
+      }
+    }
   }
 
   const cancel = async () => {
@@ -803,6 +866,7 @@ export default function App() {
     setError(null)
     try {
       await cancelJob(visibleTrackedJob.capability)
+      if (visibleTrackedJob.receipt) forget(visibleTrackedJob.receipt)
       setTrackedJobs((jobs) => {
         const removed = jobs[targetTab]
         if (!removed || removed.capability.jobId !== targetJobId) return jobs
@@ -863,6 +927,7 @@ export default function App() {
           <span><strong>GPTHub Tools</strong><small>{copy.brandTag}</small></span>
         </a>
         <div className="header-actions">
+          <Results language={language} />
           <button className="icon-button" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} title={copy.theme} aria-label={copy.theme}><SunIcon /></button>
           <button className="language-button" onClick={() => setLanguage(language === 'ru' ? 'en' : 'ru')}>{copy.language}</button>
         </div>
@@ -980,7 +1045,7 @@ export default function App() {
             </div>
             <button className="cancel-button" onClick={() => uploads.current[tab]?.abort()}>{copy.cancel}</button>
           </div> : (isSubmittingHere || visibleBusy || visibleJob || localizedError) && <div className={`job-panel ${visibleJob?.status === 'succeeded' ? 'success' : localizedError ? 'failure' : ''}`}>
-            {localizedError ? <><span className="status-icon">!</span><div><strong>{copy.failed}</strong><p>{localizedError}</p></div><div className="job-actions">{visibleTrackedJob && isRunning(visibleJob) ? <button className="cancel-button" onClick={() => void cancel()} disabled={cancelling}>{cancelling ? copy.cancelling : copy.cancel}</button> : null}</div></> : <><span className="status-icon">{visibleJob?.status === 'succeeded' ? '✓' : '···'}</span><div className="job-copy"><strong>{visibleJob?.status === 'succeeded' ? copy.ready : cancelling ? copy.cancelling : isSubmittingHere ? copy.uploading : visibleJob?.status === 'running' ? copy.running : copy.queued}</strong><div className="progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progressPercent}><span style={{ width: `${progressPercent}%` }} /></div>{progressMeta && <small className="progress-meta">{progressMeta}</small>}{visibleJob?.resultName && <small>{visibleJob.resultName}</small>}{localizedWarnings.length > 0 && <div className="job-warnings" role="status" aria-label={copy.warningsTitle}><small className="job-warnings-title">{copy.warningsTitle}</small><ul>{localizedWarnings.map((warning, index) => <li key={`${warning}-${index}`}><span aria-hidden="true">!</span>{warning}</li>)}</ul></div>}</div><div className="job-actions">{visibleJob?.status === 'succeeded' ? <button className="download-button is-ready" onClick={() => void download()}>{copy.download} ↓</button> : visibleTrackedJob ? <button className="cancel-button" onClick={() => void cancel()} disabled={cancelling}>{cancelling ? copy.cancelling : copy.cancel}</button> : null}</div></>}
+            {localizedError ? <><span className="status-icon">!</span><div><strong>{copy.failed}</strong><p>{localizedError}</p></div><div className="job-actions">{visibleTrackedJob && isRunning(visibleJob) ? <button className="cancel-button" onClick={() => void cancel()} disabled={cancelling}>{cancelling ? copy.cancelling : copy.cancel}</button> : null}</div></> : <><span className="status-icon">{visibleJob?.status === 'succeeded' ? '✓' : '···'}</span><div className="job-copy"><strong>{visibleJob?.status === 'succeeded' ? copy.ready : cancelling ? copy.cancelling : isSubmittingHere ? copy.uploading : visibleJob?.status === 'running' ? copy.running : copy.queued}</strong><div className="progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progressPercent}><span style={{ width: `${progressPercent}%` }} /></div>{progressMeta && <small className="progress-meta">{progressMeta}</small>}{visibleTrackedJob && !isSubmittingHere && <small>{visibleTrackedJob.receipt ? copy.canClose : copy.noStorage}</small>}{visibleJob?.resultName && <small>{visibleJob.resultName}</small>}{localizedWarnings.length > 0 && <div className="job-warnings" role="status" aria-label={copy.warningsTitle}><small className="job-warnings-title">{copy.warningsTitle}</small><ul>{localizedWarnings.map((warning, index) => <li key={`${warning}-${index}`}><span aria-hidden="true">!</span>{warning}</li>)}</ul></div>}</div><div className="job-actions">{visibleJob?.status === 'succeeded' ? <button className="download-button is-ready" onClick={() => void download()}>{copy.download} ↓</button> : visibleTrackedJob ? <button className="cancel-button" onClick={() => void cancel()} disabled={cancelling}>{cancelling ? copy.cancelling : copy.cancel}</button> : null}</div></>}
           </div>}
 
           {originalUrl && visibleTrackedJob?.resultUrl && <ImageComparison before={originalUrl} after={visibleTrackedJob.resultUrl} language={language} />}

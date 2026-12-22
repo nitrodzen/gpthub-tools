@@ -1,9 +1,9 @@
 import { useState } from 'react'
-import { running, type Output, type Queue } from './batches'
+import { canLeave, running, type Output, type Queue } from './batches'
 import { combine, isPdfQueue, JOIN_LIMIT } from './combine'
 import { getCopy, type Language } from './i18n'
 
-function save({ blob, name }: Output) {
+export function save({ blob, name }: Output) {
   const url = URL.createObjectURL(blob)
   const anchor = document.createElement('a')
   anchor.href = url
@@ -69,7 +69,9 @@ export function BatchPanel({ queue, language, stop, retry }: Props) {
         </button>}
     </div>
     <div className="batch-list">
-      {active && <small>{copy.keepOpen}</small>}
+      {active && !canLeave(queue) && <small>{copy.keepOpen}</small>}
+      {canLeave(queue) && <small>{copy.canClose}</small>}
+      {!active && phase === 'done' && !canLeave(queue) && <small>{copy.noStorage}</small>}
       {phase === 'done' && (tooLarge || joinError) && <small>{ru ? 'Скачайте результат по частям. Объединение в браузере недоступно для этих файлов.' : 'Download the parts individually. These results cannot be combined in this browser.'}</small>}
       {parts.map(({ files, first, job, result, error }, index) => {
         const details = job?.error?.details

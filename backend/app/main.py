@@ -8,7 +8,7 @@ import os
 import shutil
 import sqlite3
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Annotated
@@ -22,6 +22,7 @@ from redis.asyncio import Redis
 
 from .admission import UploadRoute, admission_wait, client_hash, queue_name
 from .config import settings
+from .followups import dispatch_loop, schedule
 from .image_options import validate_image_options
 from .metrics import metrics
 from .models import ErrorCode, JobCreated, JobFailure, JobStatus, JobView, Operation
@@ -59,9 +60,15 @@ async def lifespan(app: FastAPI):
         await metrics.initialize()
     except (OSError, sqlite3.Error) as exc:
         logger.warning("Metrics store is unavailable during startup: %s", exc)
-    yield
-    await app.state.queue.close()
-    await app.state.redis.aclose()
+    dispatcher = asyncio.create_task(dispatch_loop(app.state.redis, app.state.queue))
+    try:
+        yield
+    finally:
+        dispatcher.cancel()
+        with suppress(asyncio.CancelledError):
+            await dispatcher
+        await app.state.queue.close()
+        await app.state.redis.aclose()
 
 
 app = FastAPI(
@@ -262,6 +269,8 @@ async def create_job(
     operation: Operation,
     files: Annotated[list[UploadFile], File()],
     options: Annotated[str, Form()] = "{}",
+    previous_id: Annotated[str | None, Form(max_length=64)] = None,
+    previous_token: Annotated[str | None, Form(max_length=128)] = None,
 ) -> JobCreated:
     redis: Redis = request.app.state.redis
     if not files:
@@ -302,6 +311,12 @@ async def create_job(
         )
         raise
 
+    if previous_id:
+        previous = await authorized_job(redis, previous_id, previous_token or "")
+        if previous.get("operation") != operation.value:
+            raise JobFailure(ErrorCode.INVALID_FILE, "Batches must use the same operation")
+        if previous["status"] not in {"queued", "running"}:
+            previous_id = None
     ip_hash = client_hash(request)
     job_id, token = new_capability()
     if not await reserve_active_job(redis, ip_hash, job_id):
@@ -415,14 +430,7 @@ async def create_job(
             input_bytes=total,
         )
         metrics_accepted = True
-        queued = await request.app.state.queue.enqueue_job(
-            "run_operation",
-            job_id,
-            _queue_name=queue_name(operation),
-            _job_id=job_id,
-        )
-        if queued is None:
-            raise JobFailure(ErrorCode.INTERNAL_ERROR, "The job could not be queued")
+        await schedule(redis, request.app.state.queue, queue_name(operation), job_id, previous_id)
         return JobCreated(
             jobId=job_id,
             token=token,

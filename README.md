@@ -12,11 +12,11 @@ Public, bilingual file tools for [tools.gpthub.ru](https://tools.gpthub.ru): ima
 - Convert DOC, DOCX, ODT, and RTF into a single-sheet XLSX layout.
 - Convert XLS, XLSX, ODS, and CSV to DOCX, rendering each non-empty worksheet as a Word table and using saved formula values (or formula text when no cached value exists).
 - Merge and split PDFs, create PDFs from images, and render PDF pages to PNG, JPEG, or WebP.
-- Select files once. The browser sends consecutive batches of up to 20 files or 249 MiB, keeping settings and order. Keep the tab open until you save the results. Closing it discards pending uploads and browser-held results. Server results expire after an hour.
+- Select files once. The browser sends consecutive batches of up to 20 files or 249 MiB, keeping settings and order. Keep the tab open until all uploads are acknowledged. The API schedules accepted batches in order even if the browser closes. Results expire one hour after each batch completes.
 - Each batch can be saved separately. For smaller outputs the browser can combine them into one ZIP grouped by batch, or one PDF for merge and images-to-PDF. Joining is limited to 128 MiB of input to bound memory use.
 - No tool has an hourly file quota. Two workers serve each of the AI and local queues. The API accepts up to six jobs per queue including running jobs and pending uploads. When busy, the browser checks capacity again before uploading. Keep the tab open while waiting.
 - Abuse controls allow up to three active jobs per address across tools and at most 12 upload starts per address in 10 seconds. A shared 420 MiB multipart budget and a free disk reserve protect temporary storage. Existing upload, page, image and execution limits apply to each job.
-- Keep one task per top-level tool while switching tabs or reloading the page; only short-lived job metadata and its capability token are kept in the browser, never the uploaded file.
+- Open **My results** in the same browser profile to retrieve multiple submissions, including earlier jobs from the same tool. The browser stores short-lived job metadata and capability tokens, never the original files. Clearing site data or ending a private session removes access.
 - Export privacy-preserving operational and product metrics through a protected API. See [the metrics guide](docs/METRICS.md).
 
 ## Architecture

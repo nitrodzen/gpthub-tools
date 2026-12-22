@@ -42,10 +42,14 @@ async function parseError(response: Response) {
   return error
 }
 
-export async function createJob(operation: Operation, files: File[], options: Record<string, unknown>) {
+export async function createJob(operation: Operation, files: File[], options: Record<string, unknown>, previous?: JobCapability) {
   const body = new FormData()
   files.forEach((file) => body.append('files', file, file.name))
   body.append('options', JSON.stringify(options))
+  if (previous) {
+    body.append('previous_id', previous.jobId)
+    body.append('previous_token', previous.token)
+  }
   const response = await fetch(`/api/jobs/${operation}`, { method: 'POST', body })
   if (!response.ok) throw await parseError(response)
   return (await response.json()) as JobCapability

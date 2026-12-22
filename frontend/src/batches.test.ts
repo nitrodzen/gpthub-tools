@@ -55,20 +55,21 @@ it('stops during a rate wait without uploading more', async () => {
     if (next.phase === 'wait') controller.abort()
   })
   expect(state.phase).toBe('stopped')
-  expect(state.parts[0].result).toBeDefined()
+  expect(state.parts[0].capability).toBeDefined()
   expect(api.createJob).toHaveBeenCalledTimes(1)
   await runQueue(state, new AbortController().signal, publish)
   expect(api.createJob).toHaveBeenCalledTimes(3)
 })
 
-it('cancels the active job and skips every pending upload', async () => {
+it('cancels accepted parts when stopped explicitly', async () => {
+  api.getJob.mockResolvedValue({ status: 'queued' })
   api.getJob.mockImplementationOnce(async () => {
     controller.abort()
     return { status: 'running' }
   })
   await runQueue(batch(), controller.signal, publish)
-  expect(api.cancelJob).toHaveBeenCalledTimes(1)
-  expect(api.createJob).toHaveBeenCalledTimes(1)
+  expect(api.cancelJob).toHaveBeenCalledTimes(3)
+  expect(api.createJob).toHaveBeenCalledTimes(3)
   expect(state.phase).toBe('stopped')
 })
 
