@@ -11,6 +11,8 @@
   },
   "dependencies": {
     "@vitejs/plugin-react": "latest",
+    "fflate": "^0.8.2",
+    "pdf-lib": "^1.17.1",
     "qrcode-generator": "^1.4.4",
     "react": "latest",
     "react-dom": "latest",

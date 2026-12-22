@@ -4,6 +4,7 @@ import asyncio
 import hmac
 import json
 import logging
+import math
 import os
 import shutil
 import sqlite3
@@ -111,24 +112,52 @@ def client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
-async def consume_rate(redis: Redis, ip_hash: str, operation: Operation, units: int) -> None:
-    window = 3600
-    limit = 20 if operation in AI_OPERATIONS else 60
-    key = f"rate:{'ai' if operation in AI_OPERATIONS else 'local'}:{ip_hash}"
+RATE_WINDOW = 3600
+
+
+def rate_bucket(ip_hash: str, operation: Operation) -> tuple[str, int]:
     if operation is Operation.UPSCALE_PREVIEW:
-        limit = 80
-        key = f"rate:preview:{ip_hash}"
+        return f"rate:preview:{ip_hash}", 80
+    if operation in AI_OPERATIONS:
+        return f"rate:ai:{ip_hash}", 20
+    return f"rate:local:{ip_hash}", 60
+
+
+async def batch_delay(redis: Redis, key: str, limit: int, units: int) -> int:
+    # Each sorted-set entry represents one file. Count back from the newest
+    # to find the last slot that must expire before this entire batch fits.
+    rank = units - limit - 1
+    entry = await redis.zrange(key, rank, rank, withscores=True)
+    if not entry:
+        return 0
+    return max(0, math.ceil(entry[0][1] + RATE_WINDOW - time.time()))
+
+
+@app.get("/api/batch-wait/{operation}")
+async def batch_wait(
+    request: Request,
+    operation: Operation,
+    units: Annotated[int, Query(ge=1, le=settings.max_files)],
+) -> JSONResponse:
+    key, limit = rate_bucket(ip_digest(client_ip(request)), operation)
+    delay = await batch_delay(request.app.state.redis, key, limit, units)
+    return JSONResponse({"retryAfterSeconds": delay}, headers={"Cache-Control": "no-store"})
+
+
+async def consume_rate(redis: Redis, ip_hash: str, operation: Operation, units: int) -> None:
+    key, limit = rate_bucket(ip_hash, operation)
     now = time.time()
-    async with redis.pipeline(transaction=True) as pipeline:
-        await pipeline.zremrangebyscore(key, 0, now - window)
-        await pipeline.zcard(key)
-        result = await pipeline.execute()
-    current = int(result[1])
-    if current + units > limit:
-        raise JobFailure(ErrorCode.RATE_LIMITED, "The hourly processing limit has been reached")
+    await redis.zremrangebyscore(key, 0, now - RATE_WINDOW)
+    delay = await batch_delay(redis, key, limit, units)
+    if delay:
+        raise JobFailure(
+            ErrorCode.RATE_LIMITED,
+            "The hourly processing limit has been reached",
+            details={"retryAfterSeconds": delay},
+        )
     mapping = {f"{now}:{uuid.uuid4().hex}": now for _ in range(units)}
     await redis.zadd(key, mapping)
-    await redis.expire(key, window + 60)
+    await redis.expire(key, RATE_WINDOW + 60)
 
 
 def sanitize_original(name: str | None, extension: str) -> str:

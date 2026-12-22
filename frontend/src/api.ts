@@ -34,10 +34,11 @@ export type Job = {
 
 export type JobCapability = { jobId: string; token: string; expiresAt: string }
 
-async function parseError(response: Response): Promise<Error & { code?: string }> {
+async function parseError(response: Response) {
   const payload = await response.json().catch(() => null)
-  const error = new Error(payload?.error?.message || `HTTP ${response.status}`) as Error & { code?: string }
+  const error = new Error(payload?.error?.message || `HTTP ${response.status}`) as Error & { code?: string; retryAfterSeconds?: number }
   error.code = payload?.error?.code
+  error.retryAfterSeconds = payload?.error?.details?.retryAfterSeconds
   return error
 }
 
@@ -72,4 +73,10 @@ export async function cancelJob(capability: JobCapability) {
     headers: { 'X-Capability-Token': capability.token },
   })
   if (!response.ok) throw await parseError(response)
+}
+
+export async function batchWait(operation: Operation, units: number) {
+  const response = await fetch(`/api/batch-wait/${operation}?units=${units}`, { cache: 'no-store' })
+  if (!response.ok) throw await parseError(response)
+  return (await response.json() as { retryAfterSeconds: number }).retryAfterSeconds
 }

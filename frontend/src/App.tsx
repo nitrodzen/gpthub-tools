@@ -1,3 +1,5 @@
+import { BatchPanel } from './BatchPanel'
+import { newQueue, running, runQueue, splitBatches, type Queue } from './batches'
 import QrTool from './QrTool'
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { cancelJob, createJob, fetchResult, getJob, type Job, type JobCapability, type Operation } from './api'
@@ -368,7 +370,13 @@ export default function App() {
   const [documentAction, setDocumentAction] = useState<DocumentAction>(initial.documentAction)
   const [pdfAction, setPdfAction] = useState<PdfAction>('pdf-merge')
   const [files, setFiles] = useState<File[]>([])
-  const [skippedFiles, setSkippedFiles] = useState(0)
+  const batches = useMemo(() => splitBatches(files), [files])
+  const [queues, setQueues] = useState<Partial<Record<Tab, Queue>>>({})
+  const controllers = useRef<Partial<Record<Tab, AbortController>>>({})
+  const queue = queues[tab]
+  const queueActive = running(queue)
+  const hasQueue = Object.values(queues).some(running)
+  const [batchKey, setBatchKey] = useState(0)
   const [language, setLanguage] = useState<Language>(() => (localStorage.getItem('gpthub-language') as Language) || 'ru')
   const [theme, setTheme] = useState<Theme>(() => {
     const saved = localStorage.getItem('gpthub-theme') as Theme | null
@@ -413,12 +421,13 @@ export default function App() {
   const visibleTrackedJob = trackedJobs[tab]
   const visibleJob = visibleTrackedJob?.job || null
   const visibleBusy = Boolean(visibleTrackedJob && isRunning(visibleJob))
-  const busy = submitting || visibleBusy
+  const busy = submitting || visibleBusy || queueActive
   const isSubmittingHere = submitting && submittingTab === tab
   const hasRunningJobs = submitting || Object.values(trackedJobs).some((entry) => entry && isRunning(entry.job))
   const completedJobs = Object.values(trackedJobs).filter((entry): entry is TrackedJob => Boolean(entry?.job?.status === 'succeeded'))
   const unreadReadyJobs = Object.values(trackedJobs).filter((entry): entry is TrackedJob => Boolean(entry?.job?.status === 'succeeded' && !entry.seen))
   const readyCountByTab = (target: Tab) => unreadReadyJobs.filter((entry) => entry.tab === target).length
+    + Number(queues[target]?.phase === 'done' && target !== tab)
   const pollableJobsKey = Object.values(trackedJobs)
     .filter((entry): entry is TrackedJob => Boolean(entry && (isRunning(entry.job) || (entry.tab === tab && entry.job?.status === 'succeeded' && entry.job.resultType?.startsWith('image/') && entry.fileCount === 1 && !entry.resultUrl))))
     .map((entry) => `${entry.capability.jobId}:${entry.job?.status || 'pending'}`)
@@ -441,7 +450,6 @@ export default function App() {
       setMode(next.mode)
       setDocumentAction(next.documentAction)
       setFiles([])
-      setSkippedFiles(0)
       setError(null)
       if (next.normalizeDocumentsRoute) {
         window.history.replaceState({}, '', `/convert/documents/${DEFAULT_DOCUMENT_ACTION}${window.location.search}${window.location.hash}`)
@@ -477,7 +485,7 @@ export default function App() {
     }
   }, [])
   useEffect(() => {
-    const isReady = completedJobs.length > 0
+    const isReady = completedJobs.length > 0 || Object.values(queues).some(item => item?.phase === 'done')
     document.title = isReady ? `${copy.tabReady} — GPTHub Tools` : initialTitleRef.current
     setFavicon(isReady ? READY_FAVICON : initialFaviconRef.current || '/favicon.svg')
 
@@ -493,7 +501,7 @@ export default function App() {
         new Notification('GPTHub Tools', { body: copy.notificationReady })
       }
     }
-  }, [completedJobs, copy.notificationReady, copy.tabReady, unreadReadyJobs])
+  }, [completedJobs, copy.notificationReady, copy.tabReady, unreadReadyJobs, queues])
   useEffect(() => {
     if (!hasRunningJobs) return
     setClock(Date.now())
@@ -601,15 +609,12 @@ export default function App() {
 
   const resetForm = () => {
     setFiles([])
-    setSkippedFiles(0)
     setError(null)
   }
 
   const addFiles = (incoming: File[]) => {
     if (!incoming.length) return
-    const next = [...files, ...incoming]
-    setSkippedFiles(Math.max(0, next.length - 20))
-    setFiles(next.slice(0, 20))
+    setFiles(current => [...current, ...incoming])
     setError(null)
   }
 
@@ -650,6 +655,32 @@ export default function App() {
     if (mode === 'documents') return DOCUMENT_ACCEPTS[documentAction]
     return '.pdf'
   }, [tab, mode, documentAction, pdfAction])
+
+  useEffect(() => {
+    if (!hasQueue) return
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault()
+      event.returnValue = true
+    }
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [hasQueue])
+
+  useEffect(() => {
+    const active = controllers.current
+    return () => Object.values(active).forEach(controller => controller.abort())
+  }, [])
+
+  const startQueue = (target: Tab, plan: Queue) => {
+    if (controllers.current[target]) return
+    const controller = new AbortController()
+    controllers.current[target] = controller
+    const publish = (next: Queue) => setQueues(previous => ({ ...previous, [target]: next }))
+    publish(plan)
+    void runQueue(plan, controller.signal, publish).finally(() => {
+      delete controllers.current[target]
+    })
+  }
 
   const submit = async () => {
     if (submittingRef.current || busy) return
@@ -692,9 +723,27 @@ export default function App() {
           }
         }
       }
+      if (batches.length > 1) {
+        setTrackedJobs(jobs => {
+          const previous = jobs[targetTab]
+          if (previous?.resultUrl) URL.revokeObjectURL(previous.resultUrl)
+          const next = { ...jobs }
+          delete next[targetTab]
+          return next
+        })
+        setBatchKey(key => key + 1)
+        startQueue(targetTab, newQueue(targetOperation, options, batches))
+        return
+      }
       const started = Date.now()
       setClock(started)
       const created = await createJob(targetOperation, sourceFiles, options)
+      setQueues(previous => {
+        if (!previous[targetTab]) return previous
+        const next = { ...previous }
+        delete next[targetTab]
+        return next
+      })
       setTrackedJobs((jobs) => {
         const replaced = jobs[targetTab]
         if (replaced?.resultUrl) URL.revokeObjectURL(replaced.resultUrl)
@@ -871,11 +920,14 @@ export default function App() {
         )}
 
         {tab === 'qr' ? <QrTool ru={language === 'ru'}/> : <><section className="workspace-card">
+          {queue && <BatchPanel key={tab + batchKey} queue={queue} language={language} stop={() => controllers.current[tab]?.abort()} retry={() => startQueue(tab, queue)} />}
           <div className="workspace-grid">
             <div className="upload-column">
               <FileDrop files={files} accept={accept} onAdd={addFiles} copy={copy} />
-              {skippedFiles > 0 && <div className="notice" role="alert">{copy.skippedFiles.replace('{count}', String(skippedFiles))}</div>}
-              <FileList files={files} setFiles={next => { setFiles(next); setSkippedFiles(0) }} copy={copy} />
+              {batches.length > 1 && !queueActive && <div className="notice" role="status"><p>
+                {copy.batchHint.replace('{files}', String(files.length)).replace('{batches}', String(batches.length))} {copy.keepOpen}
+              </p></div>}
+              <FileList files={files} setFiles={setFiles} copy={copy} />
               {tab === 'upscale' && <ModelExplorer file={files[0]} model={model} scale={scale} strength={strength} faceRestoration={faceRestoration} language={language} />}
             </div>
             <div className="settings-column">

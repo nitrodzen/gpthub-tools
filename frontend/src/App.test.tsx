@@ -4,6 +4,7 @@ import App, { estimateDuration, formatDuration, ZoomPane } from './App'
 import { getCopy } from './i18n'
 
 const apiMocks = vi.hoisted(() => ({
+  batchWait: vi.fn(),
   createJob: vi.fn(),
   getJob: vi.fn(),
   fetchResult: vi.fn(),
@@ -19,16 +20,28 @@ describe('App', () => {
     window.history.replaceState({}, '', '/upscale')
   })
 
-  it('shows the skipped count when adding files over the limit', () => {
+  it('retains every file and downloads the first result before sending the next batch', async () => {
     window.history.replaceState({}, '', '/convert/pdf')
+    apiMocks.batchWait.mockResolvedValue(0)
+    apiMocks.createJob.mockResolvedValueOnce({ jobId: 'one' }).mockResolvedValueOnce({ jobId: 'two' })
+    apiMocks.getJob.mockResolvedValue({ status: 'succeeded', resultName: 'pages.zip' })
+    let finish!: (blob: Blob) => void
+    apiMocks.fetchResult.mockReturnValueOnce(new Promise<Blob>(resolve => { finish = resolve }))
+      .mockResolvedValueOnce(new Blob())
     const { container } = render(<App />)
+    fireEvent.click(screen.getByRole('button', { name: 'PDF → изображения' }))
     const input = container.querySelector('input[type="file"]')!
     const files = Array.from({ length: 22 }, (_, i) => new File(['pdf'], `doc-${i}.pdf`))
     fireEvent.change(input, { target: { files: files.slice(0, 4) } })
     fireEvent.change(input, { target: { files: files.slice(4) } })
-    expect(screen.getByRole('alert')).toHaveTextContent('Пропущено — 2')
-    expect(screen.getByText('doc-19.pdf')).toBeInTheDocument()
-    expect(screen.queryByText('doc-20.pdf')).not.toBeInTheDocument()
+    expect(screen.getByText('doc-21.pdf')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Начать обработку' }))
+    await waitFor(() => expect(apiMocks.fetchResult).toHaveBeenCalledTimes(1))
+    expect(apiMocks.createJob).toHaveBeenCalledTimes(1)
+    finish(new Blob())
+    expect(await screen.findByText(/Скачать всё в ZIP/)).toBeInTheDocument()
+    expect(apiMocks.createJob.mock.calls.map(call => call[1])).toEqual([files.slice(0, 20), files.slice(20)])
+    expect(apiMocks.createJob.mock.calls[0][2]).toEqual(apiMocks.createJob.mock.calls[1][2])
   })
 
   it('submits both PDFs and identifies the document with an invalid range', async () => {

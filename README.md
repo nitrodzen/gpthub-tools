@@ -12,7 +12,9 @@ Public, bilingual file tools for [tools.gpthub.ru](https://tools.gpthub.ru): ima
 - Convert DOC, DOCX, ODT, and RTF into a single-sheet XLSX layout.
 - Convert XLS, XLSX, ODS, and CSV to DOCX, rendering each non-empty worksheet as a Word table and using saved formula values (or formula text when no cached value exists).
 - Merge and split PDFs, create PDFs from images, and render PDF pages to PNG, JPEG, or WebP.
-- Process up to 20 files asynchronously with one-hour result retention.
+- Select files once. The browser sends consecutive batches of up to 20 files or 249 MiB, keeping settings and order. Keep the tab open until you save the results. Closing it discards pending uploads and browser-held results. Server results expire after an hour.
+- Each batch can be saved separately. For smaller outputs the browser can combine them into one ZIP grouped by batch, or one PDF for merge and images-to-PDF. Joining is limited to 128 MiB of input to bound memory use.
+- The queue checks the hourly quota before each upload (60 local files or 20 AI files per address). When slots are unavailable it waits and checks again. Resume skips successful batches.
 - Keep one task per top-level tool while switching tabs or reloading the page; only short-lived job metadata and its capability token are kept in the browser, never the uploaded file.
 - Export privacy-preserving operational and product metrics through a protected API. See [the metrics guide](docs/METRICS.md).
 
