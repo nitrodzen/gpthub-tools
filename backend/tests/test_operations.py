@@ -76,6 +76,50 @@ def test_merge_and_split_pdf(tmp_path: Path) -> None:
     assert split.suffix == ".zip"
 
 
+def test_split_batch_each_page_with_same_names(tmp_path: Path) -> None:
+    source = tmp_path / "Лист.pdf"
+    make_pdf(source, 2)
+    result = split_pdf([item(source)] * 20, tmp_path, {"mode": "each"})
+    with ZipFile(result) as archive:
+        assert archive.namelist() == [
+            f"{index:02d}-Лист-pages-{page}-{page}_{page}.pdf"
+            for index in range(1, 21)
+            for page in (1, 2)
+        ]
+        for name in archive.namelist():
+            with pikepdf.open(BytesIO(archive.read(name))) as document:
+                assert len(document.pages) == 1
+
+
+def test_split_batch_ranges_validated_before_writing(tmp_path: Path) -> None:
+    first = tmp_path / "first.pdf"
+    second = tmp_path / "second.pdf"
+    make_pdf(first, 3)
+    make_pdf(second, 2)
+    files = [item(first), item(second)]
+    with pytest.raises(JobFailure) as failure:
+        split_pdf(files, tmp_path, {"mode": "ranges", "ranges": "1-3"})
+    assert failure.value.details == {"pdfIndex": 2, "pageCount": 2}
+    assert set(tmp_path.iterdir()) == {first, second}
+    result = split_pdf(files, tmp_path, {"mode": "ranges", "ranges": "1-2,2"})
+    with ZipFile(result) as archive:
+        assert archive.namelist() == [
+            "01-first-pages-1-2_1.pdf", "01-first-pages-2-2_2.pdf",
+            "02-second-pages-1-2_1.pdf", "02-second-pages-2-2_2.pdf",
+        ]
+    result = split_pdf([item(first)], tmp_path, {"ranges": "1-3"})
+    assert result.name == "pages-1-3_1.pdf"
+
+
+def test_split_batch_limits_total_selected_pages(tmp_path: Path) -> None:
+    source = tmp_path / "book.pdf"
+    make_pdf(source, 126)
+    with pytest.raises(JobFailure) as failure:
+        split_pdf([item(source)] * 2, tmp_path, {"mode": "each"})
+    assert failure.value.code == ErrorCode.PDF_TOO_MANY_PAGES
+    assert list(tmp_path.iterdir()) == [source]
+
+
 def test_pdf_to_images_batch(tmp_path: Path) -> None:
     first = tmp_path / "Каталог.pdf"
     other = tmp_path / "лист.pdf"

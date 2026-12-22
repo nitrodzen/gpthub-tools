@@ -29,7 +29,7 @@ export type Job = {
     message: string
     details?: Record<string, unknown>
   }>
-  error?: { code: string; message: string }
+  error?: { code: string; message: string; details?: { pdfIndex?: number; pageCount?: number } }
 }
 
 export type JobCapability = { jobId: string; token: string; expiresAt: string }

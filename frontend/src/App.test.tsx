@@ -19,6 +19,36 @@ describe('App', () => {
     window.history.replaceState({}, '', '/upscale')
   })
 
+  it('shows the skipped count when adding files over the limit', () => {
+    window.history.replaceState({}, '', '/convert/pdf')
+    const { container } = render(<App />)
+    const input = container.querySelector('input[type="file"]')!
+    const files = Array.from({ length: 22 }, (_, i) => new File(['pdf'], `doc-${i}.pdf`))
+    fireEvent.change(input, { target: { files: files.slice(0, 4) } })
+    fireEvent.change(input, { target: { files: files.slice(4) } })
+    expect(screen.getByRole('alert')).toHaveTextContent('Пропущено — 2')
+    expect(screen.getByText('doc-19.pdf')).toBeInTheDocument()
+    expect(screen.queryByText('doc-20.pdf')).not.toBeInTheDocument()
+  })
+
+  it('submits both PDFs and identifies the document with an invalid range', async () => {
+    window.history.replaceState({}, '', '/convert/pdf')
+    apiMocks.createJob.mockResolvedValue({
+      jobId: 'split', token: 'test-token', expiresAt: '2099-07-11T03:00:00Z',
+    })
+    apiMocks.getJob.mockResolvedValue({
+      jobId: 'split', operation: 'pdf-split', status: 'failed', progress: 0, total: 2,
+      error: { code: 'INVALID_FILE', message: 'Invalid range', details: { pdfIndex: 2, pageCount: 2 } },
+    })
+    const { container } = render(<App />)
+    fireEvent.click(screen.getByRole('button', { name: 'Разделить PDF' }))
+    const files = ['first.pdf', 'second.pdf'].map(name => new File(['pdf'], name))
+    fireEvent.change(container.querySelector('input[type="file"]')!, { target: { files } })
+    fireEvent.click(screen.getByRole('button', { name: 'Начать обработку' }))
+    expect(await screen.findByText(/Проверьте диапазон страниц для PDF №2/)).toBeInTheDocument()
+    expect(apiMocks.createJob).toHaveBeenCalledWith('pdf-split', files, { mode: 'ranges', ranges: '1-3' })
+  })
+
   it('renders the three primary tools', () => {
     render(<App />)
     expect(screen.getByText('Увеличение изображений')).toBeInTheDocument()

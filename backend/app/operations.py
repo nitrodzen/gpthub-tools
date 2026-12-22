@@ -489,22 +489,52 @@ def parse_ranges(value: str, page_count: int) -> list[tuple[int, int]]:
     return ranges
 
 
+def pdf_batch_prefix(files: list[dict[str, Any]], index: int) -> str:
+    if len(files) == 1:
+        return ""
+    return f"{index:02d}-{clean_stem(files[index - 1]['original'])[:48]}-"
+
+
 def split_pdf(files: list[dict[str, Any]], output_dir: Path, options: dict[str, Any]) -> Path:
-    if len(files) != 1:
-        raise JobFailure(ErrorCode.INVALID_FILE, "PDF splitting accepts one file")
+    if not files:
+        raise JobFailure(ErrorCode.INVALID_FILE, "Select at least one PDF")
     outputs: list[Path] = []
-    with pikepdf.open(files[0]["path"]) as source:
-        if options.get("mode") == "each":
-            ranges = [(index, index) for index in range(len(source.pages))]
-        else:
-            ranges = parse_ranges(str(options.get("ranges", "")), len(source.pages))
-        for number, (start, end) in enumerate(ranges, 1):
-            result = pikepdf.Pdf.new()
-            result.pages.extend(source.pages[start : end + 1])
-            destination = output_dir / f"pages-{start + 1}-{end + 1}_{number}.pdf"
-            result.save(destination)
-            result.close()
-            outputs.append(destination)
+    total_bytes = 0
+    total_pages = 0
+    with ExitStack() as stack:
+        plans = []
+        for index, item in enumerate(files, 1):
+            source = stack.enter_context(pikepdf.open(item["path"]))
+            count = len(source.pages)
+            if not count:
+                raise JobFailure(ErrorCode.INVALID_FILE, "The PDF has no pages")
+            if options.get("mode") == "each":
+                ranges = [(page, page) for page in range(count)]
+            else:
+                try:
+                    ranges = parse_ranges(str(options.get("ranges", "")), count)
+                except JobFailure as exc:
+                    raise JobFailure(
+                        exc.code,
+                        f"PDF #{index} ({count} pages): {exc.message}",
+                        details={"pdfIndex": index, "pageCount": count},
+                    ) from exc
+            total_pages += sum(end - start + 1 for start, end in ranges)
+            if total_pages > settings.max_pdf_pages:
+                raise JobFailure(ErrorCode.PDF_TOO_MANY_PAGES, "Too many selected PDF pages")
+            plans.append((source, ranges, pdf_batch_prefix(files, index)))
+
+        for source, ranges, prefix in plans:
+            for number, (start, end) in enumerate(ranges, 1):
+                name = f"{prefix}pages-{start + 1}-{end + 1}_{number}.pdf"
+                destination = output_dir / name
+                with pikepdf.Pdf.new() as result:
+                    result.pages.extend(source.pages[start : end + 1])
+                    result.save(destination)
+                total_bytes += destination.stat().st_size
+                if total_bytes > settings.max_result_bytes:
+                    raise JobFailure(ErrorCode.RESULT_TOO_LARGE, "Split PDFs are too large")
+                outputs.append(destination)
     return package_outputs(output_dir, outputs, "split-pdf.zip")
 
 
@@ -566,9 +596,7 @@ def pdf_to_images(files: list[dict[str, Any]], output_dir: Path, options: dict[s
             raise JobFailure(ErrorCode.PDF_TOO_MANY_PAGES, "Too many PDF pages in one job")
 
         for index, document in enumerate(documents, 1):
-            prefix = ""
-            if len(files) > 1:
-                prefix = f"{index:02d}-{clean_stem(files[index - 1]['original'])[:48]}-"
+            prefix = pdf_batch_prefix(files, index)
             for number in range(1, len(document) + 1):
                 name = f"{prefix}page-{number:03d}{image_extension(fmt)}"
                 destination = output_dir / name

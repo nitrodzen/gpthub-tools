@@ -368,6 +368,7 @@ export default function App() {
   const [documentAction, setDocumentAction] = useState<DocumentAction>(initial.documentAction)
   const [pdfAction, setPdfAction] = useState<PdfAction>('pdf-merge')
   const [files, setFiles] = useState<File[]>([])
+  const [skippedFiles, setSkippedFiles] = useState(0)
   const [language, setLanguage] = useState<Language>(() => (localStorage.getItem('gpthub-language') as Language) || 'ru')
   const [theme, setTheme] = useState<Theme>(() => {
     const saved = localStorage.getItem('gpthub-theme') as Theme | null
@@ -440,6 +441,7 @@ export default function App() {
       setMode(next.mode)
       setDocumentAction(next.documentAction)
       setFiles([])
+      setSkippedFiles(0)
       setError(null)
       if (next.normalizeDocumentsRoute) {
         window.history.replaceState({}, '', `/convert/documents/${DEFAULT_DOCUMENT_ACTION}${window.location.search}${window.location.hash}`)
@@ -599,11 +601,15 @@ export default function App() {
 
   const resetForm = () => {
     setFiles([])
+    setSkippedFiles(0)
     setError(null)
   }
 
   const addFiles = (incoming: File[]) => {
-    setFiles((current) => [...current, ...incoming].slice(0, 20))
+    if (!incoming.length) return
+    const next = [...files, ...incoming]
+    setSkippedFiles(Math.max(0, next.length - 20))
+    setFiles(next.slice(0, 20))
     setError(null)
   }
 
@@ -760,7 +766,10 @@ export default function App() {
   const title = tab === 'qr' ? (language === 'ru' ? 'Генератор QR-кодов' : 'QR code generator') : tab === 'studio' ? (language === 'ru' ? 'Комбо-обработка' : 'Combo processing') : tab === 'upscale' ? copy.upscaleTitle : tab === 'remove' ? copy.removeTitle : copy.convertTitle
   const lead = tab === 'qr' ? (language === 'ru' ? 'Создайте QR-код прямо в браузере и скачайте его для экрана или печати.' : 'Create a QR code in your browser and download it for screen or print.') : tab === 'studio' ? (language === 'ru' ? 'Удаление фона, улучшение, увеличение и нужный размер — всё за один запуск.' : 'Background removal, enhancement, upscaling and resizing — all in one run.') : tab === 'upscale' ? copy.upscaleLead : tab === 'remove' ? copy.removeLead : copy.convertLead
   const visibleError = visibleTrackedJob?.error || visibleJob?.error || error
-  const localizedError = visibleError?.code ? copy.errors[visibleError.code] || visibleError.message : visibleError?.message
+  const rangeError = visibleJob?.error?.details
+  const localizedError = visibleJob?.operation === 'pdf-split' && rangeError?.pdfIndex && rangeError.pageCount
+    ? copy.invalidPdfRange.replace('{index}', String(rangeError.pdfIndex)).replace('{pages}', String(rangeError.pageCount))
+    : visibleError?.code ? copy.errors[visibleError.code] || visibleError.message : visibleError?.message
   const localizedWarnings = (visibleJob?.warnings || []).map((warning) => copy.warnings[warning.code] || warning.message || warning.code)
   const startedAt = visibleJob?.createdAt ? Date.parse(visibleJob.createdAt) : visibleTrackedJob?.submittedAt
   const elapsedSeconds = startedAt ? Math.max(0, Math.floor((clock - startedAt) / 1000)) : 0
@@ -865,7 +874,8 @@ export default function App() {
           <div className="workspace-grid">
             <div className="upload-column">
               <FileDrop files={files} accept={accept} onAdd={addFiles} copy={copy} />
-              <FileList files={files} setFiles={setFiles} copy={copy} />
+              {skippedFiles > 0 && <div className="notice" role="alert">{copy.skippedFiles.replace('{count}', String(skippedFiles))}</div>}
+              <FileList files={files} setFiles={next => { setFiles(next); setSkippedFiles(0) }} copy={copy} />
               {tab === 'upscale' && <ModelExplorer file={files[0]} model={model} scale={scale} strength={strength} faceRestoration={faceRestoration} language={language} />}
             </div>
             <div className="settings-column">
@@ -895,6 +905,7 @@ export default function App() {
               )}
               {((tab === 'convert' && mode === 'images') || tab === 'studio') && <div className="dimension-grid"><div className="field"><label><span className="label-with-hint">{copy.maxWidth}<Hint text={copy.dimensionsHint} /></span></label><input inputMode="numeric" value={maxWidth} onChange={(event) => setMaxWidth(event.target.value.replace(/\D/g, ''))} placeholder={copy.optional} /></div><div className="field"><label>{copy.maxHeight}</label><input inputMode="numeric" value={maxHeight} onChange={(event) => setMaxHeight(event.target.value.replace(/\D/g, ''))} placeholder={copy.optional} /></div></div>}
               {operation === 'pdf-split' && <><div className="field"><label>{copy.splitMode}</label><select value={splitMode} onChange={(event) => setSplitMode(event.target.value)}><option value="ranges">{copy.byRanges}</option><option value="each">{copy.eachPage}</option></select></div>{splitMode === 'ranges' && <div className="field"><label>{copy.ranges}</label><input value={ranges} onChange={(event) => setRanges(event.target.value)} placeholder={copy.rangesHint} /></div>}</>}
+              {operation === 'pdf-split' && <small className="field-help">{copy.splitBatchHint}</small>}
               {operation === 'images-to-pdf' && <><div className="field"><label>{copy.pageSize}</label><select value={pageSize} onChange={(event) => setPageSize(event.target.value)}><option value="a4">{copy.a4}</option><option value="original">{copy.original}</option></select></div><div className="field"><label>{copy.orientation}</label><select value={orientation} onChange={(event) => setOrientation(event.target.value)}><option value="auto">{copy.auto}</option><option value="portrait">{copy.portrait}</option><option value="landscape">{copy.landscape}</option></select></div><div className="field"><label>{copy.margin}<output>{margin}</output></label><input type="range" min="0" max="30" value={margin} onChange={(event) => setMargin(Number(event.target.value))} /></div></>}
               {operation === 'pdf-to-images' && <div className="field"><label><span className="label-with-hint">{copy.dpi}<Hint text={dpiHint} /></span></label><div className="segmented"><button className={dpi === 150 ? 'active' : ''} onClick={() => setDpi(150)}>150 DPI</button><button className={dpi === 300 ? 'active' : ''} onClick={() => setDpi(300)}>300 DPI</button></div><small className="field-help">{copy.pdfBatchHint}</small></div>}
               {operation === 'excel-to-word' && <><div className="field"><label><span className="label-with-hint">{copy.csvDelimiter}<Hint text={copy.csvDelimiterHint} /></span></label><select value={csvDelimiter} aria-label={copy.csvDelimiter} onChange={(event) => setCsvDelimiter(event.target.value as CsvDelimiter)}><option value="auto">{copy.detectAutomatically}</option><option value="comma">{copy.comma}</option><option value="semicolon">{copy.semicolon}</option><option value="tab">{copy.tabDelimiter}</option><option value="pipe">{copy.pipe}</option></select></div><div className="field"><label><span className="label-with-hint">{copy.csvEncoding}<Hint text={copy.csvEncodingHint} /></span></label><select value={csvEncoding} aria-label={copy.csvEncoding} onChange={(event) => setCsvEncoding(event.target.value as CsvEncoding)}><option value="auto">{copy.detectAutomatically}</option><option value="utf-8">UTF-8</option><option value="windows-1251">Windows-1251</option></select></div></>}
