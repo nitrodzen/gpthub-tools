@@ -1,5 +1,6 @@
 from io import BytesIO
 from pathlib import Path
+from zipfile import ZipFile
 
 import httpx
 import pikepdf
@@ -14,6 +15,7 @@ from app.operations import (
     merge_pdfs,
     parse_ranges,
     pdf_has_text_layer,
+    pdf_to_images,
     split_pdf,
     validated_upscale_png,
 )
@@ -72,6 +74,52 @@ def test_merge_and_split_pdf(tmp_path: Path) -> None:
         assert len(document.pages) == 3
     split = split_pdf([item(merged)], output, {"mode": "ranges", "ranges": "1-2,3"})
     assert split.suffix == ".zip"
+
+
+def test_pdf_to_images_batch(tmp_path: Path) -> None:
+    first = tmp_path / "Каталог.pdf"
+    other = tmp_path / "лист.pdf"
+    with pikepdf.Pdf.new() as pdf:
+        pdf.add_blank_page(page_size=(72, 36))
+        pdf.save(other)
+        pdf.add_blank_page(page_size=(36, 72))
+        pdf.save(first)
+    files = [item(first)] + [item(other) for _ in range(19)]
+    result = pdf_to_images(files, tmp_path, {"format": "jpg", "dpi": 300})
+    assert result.name == "pdf-pages.zip"
+    with ZipFile(result) as archive:
+        assert archive.namelist() == [
+            "01-Каталог-page-001.jpg",
+            "01-Каталог-page-002.jpg",
+            *(f"{index:02d}-лист-page-001.jpg" for index in range(2, 21)),
+        ]
+        for index, name in enumerate(archive.namelist()):
+            with Image.open(BytesIO(archive.read(name))) as image:
+                assert image.format == "JPEG"
+                assert image.size == ((150, 300) if index == 1 else (300, 150))
+                image.load()
+
+
+def test_pdf_to_images_single_document(tmp_path: Path) -> None:
+    source = tmp_path / "file.pdf"
+    make_pdf(source, 1)
+    result = pdf_to_images([item(source)], tmp_path, {})
+    assert result.name == "page-001.png"
+    with Image.open(result) as image:
+        assert image.format == "PNG"
+    make_pdf(source, 2)
+    result = pdf_to_images([item(source)], tmp_path, {"format": "webp"})
+    with ZipFile(result) as archive:
+        assert archive.namelist() == ["page-001.webp", "page-002.webp"]
+
+
+def test_pdf_to_images_batch_page_limit(tmp_path: Path) -> None:
+    source = tmp_path / "book.pdf"
+    make_pdf(source, 126)
+    with pytest.raises(JobFailure) as failure:
+        pdf_to_images([item(source), item(source)], tmp_path, {})
+    assert failure.value.code == ErrorCode.PDF_TOO_MANY_PAGES
+    assert list(tmp_path.iterdir()) == [source]
 
 
 def test_blank_pdf_has_no_text_layer(tmp_path: Path) -> None:

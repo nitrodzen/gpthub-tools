@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
 import os
 import re
 import shutil
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import uuid
 import zipfile
+from contextlib import ExitStack, closing
 from pathlib import Path
 from typing import Any
 
@@ -542,22 +544,45 @@ def images_to_pdf(files: list[dict[str, Any]], output_dir: Path, options: dict[s
 
 
 def pdf_to_images(files: list[dict[str, Any]], output_dir: Path, options: dict[str, Any]) -> Path:
-    if len(files) != 1:
-        raise JobFailure(ErrorCode.INVALID_FILE, "PDF rendering accepts one file")
+    if not files:
+        raise JobFailure(ErrorCode.INVALID_FILE, "Select at least one PDF")
     fmt = str(options.get("format", "png")).lower()
     if fmt not in {"jpg", "jpeg", "png", "webp"}:
         raise JobFailure(ErrorCode.UNSUPPORTED_FORMAT, "Unsupported output image format")
     dpi = int(options.get("dpi", 150))
     if dpi not in {150, 300}:
         raise JobFailure(ErrorCode.INVALID_FILE, "DPI must be 150 or 300")
-    document = pdfium.PdfDocument(files[0]["path"])
+    scale = dpi / 72
+    quality = int(options.get("quality", 100))
     outputs: list[Path] = []
-    for number, page in enumerate(document, 1):
-        bitmap = page.render(scale=dpi / 72)
-        image = bitmap.to_pil()
-        destination = output_dir / f"page-{number:03d}{image_extension(fmt)}"
-        save_image(image, destination, fmt, int(options.get("quality", 100)))
-        outputs.append(destination)
+    total_bytes = 0
+    with ExitStack() as stack:
+        documents = [
+            stack.enter_context(closing(pdfium.PdfDocument(item["path"]))) for item in files
+        ]
+        if any(len(doc) == 0 for doc in documents):
+            raise JobFailure(ErrorCode.INVALID_FILE, "The PDF has no pages")
+        if sum(map(len, documents)) > settings.max_pdf_pages:
+            raise JobFailure(ErrorCode.PDF_TOO_MANY_PAGES, "Too many PDF pages in one job")
+
+        for index, document in enumerate(documents, 1):
+            prefix = ""
+            if len(files) > 1:
+                prefix = f"{index:02d}-{clean_stem(files[index - 1]['original'])[:48]}-"
+            for number in range(1, len(document) + 1):
+                name = f"{prefix}page-{number:03d}{image_extension(fmt)}"
+                destination = output_dir / name
+                with closing(document[number - 1]) as page:
+                    width, height = page.get_size()
+                    pixels = math.ceil(width * scale) * math.ceil(height * scale)
+                    if pixels > settings.max_image_pixels:
+                        raise JobFailure(ErrorCode.IMAGE_TOO_LARGE, "PDF page is too large")
+                    with closing(page.render(scale=scale)) as bitmap, bitmap.to_pil() as image:
+                        save_image(image, destination, fmt, quality)
+                total_bytes += destination.stat().st_size
+                if total_bytes > settings.max_result_bytes:
+                    raise JobFailure(ErrorCode.RESULT_TOO_LARGE, "PDF images are too large")
+                outputs.append(destination)
     return package_outputs(output_dir, outputs, "pdf-pages.zip")
 
 
