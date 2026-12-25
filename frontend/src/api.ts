@@ -55,20 +55,68 @@ export async function createJob(operation: Operation, files: File[], options: Re
   return (await response.json()) as JobCapability
 }
 
-export async function getJob(capability: JobCapability) {
-  const response = await fetch(`/api/jobs/${capability.jobId}`, {
-    headers: { 'X-Capability-Token': capability.token },
+const RETRY_DELAYS = [500, 1500]
+const TEMPORARY_STATUS = new Set([408, 500, 502, 503, 504])
+
+function pause(ms: number, signal?: AbortSignal) {
+  return new Promise<void>(resolve => {
+    const finish = () => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', finish)
+      resolve()
+    }
+    const timer = setTimeout(finish, ms)
+    if (signal?.aborted) finish()
+    else signal?.addEventListener('abort', finish)
   })
-  if (!response.ok) throw await parseError(response)
-  return (await response.json()) as Job
 }
 
-export async function fetchResult(capability: JobCapability) {
-  const response = await fetch(`/api/jobs/${capability.jobId}/download`, {
-    headers: { 'X-Capability-Token': capability.token },
-  })
-  if (!response.ok) throw await parseError(response)
-  return response.blob()
+// Retry only reads of an accepted job. Replaying a POST after a lost
+// acknowledgement could submit the same files twice.
+async function readJob<T>(
+  capability: JobCapability, path: '' | '/download', read: (response: Response) => Promise<T>, signal?: AbortSignal,
+) {
+  for (let attempt = 0; ; attempt++) {
+    if (signal?.aborted) throw signal.reason
+    const controller = new AbortController()
+    const abort = () => controller.abort()
+    signal?.addEventListener('abort', abort)
+    const timeout = setTimeout(abort, 15000)
+    let response: Response | undefined
+    try {
+      response = await fetch(`/api/jobs/${capability.jobId}${path}`, {
+        headers: { 'X-Capability-Token': capability.token },
+        signal: controller.signal,
+        cache: 'no-store',
+      })
+      if (!response.ok) throw await parseError(response)
+      // Allow large files to keep streaming on slow connections.
+      if (path === '/download') clearTimeout(timeout)
+      return await read(response)
+    } catch (caught) {
+      if (signal?.aborted) throw signal.reason
+      const temporary = response && !response.ok
+        ? TEMPORARY_STATUS.has(response.status) && !response.headers.has('Retry-After')
+        : controller.signal.aborted || caught instanceof TypeError
+      if (!temporary) throw caught
+      if (attempt === RETRY_DELAYS.length) {
+        if ((caught as { code?: unknown }).code && !controller.signal.aborted) throw caught
+        throw Object.assign(new Error('Connection interrupted', { cause: caught }), { code: 'NETWORK_ERROR' })
+      }
+    } finally {
+      clearTimeout(timeout)
+      signal?.removeEventListener('abort', abort)
+    }
+    await pause(RETRY_DELAYS[attempt], signal)
+  }
+}
+
+export function getJob(capability: JobCapability, signal?: AbortSignal) {
+  return readJob(capability, '', response => response.json() as Promise<Job>, signal)
+}
+
+export function fetchResult(capability: JobCapability, signal?: AbortSignal) {
+  return readJob(capability, '/download', response => response.blob(), signal)
 }
 
 export async function cancelJob(capability: JobCapability) {

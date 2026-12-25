@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import App, { estimateDuration, formatDuration, ZoomPane } from './App'
 import { getCopy } from './i18n'
@@ -19,6 +19,28 @@ describe('App', () => {
     apiMocks.batchWait.mockResolvedValue(0)
     localStorage.clear()
     window.history.replaceState({}, '', '/upscale')
+  })
+
+  it('pastes an image locally and keeps it when reselecting the same tool', () => {
+    window.history.replaceState({}, '', '/convert/images')
+    render(<App />)
+    const file = new File(['image'], 'pasted.png', { type: 'image/png' })
+    fireEvent.paste(document.body, { clipboardData: { files: [file] } })
+    fireEvent.click(screen.getByRole('button', { name: 'Конвертер' }))
+    fireEvent.click(screen.getByRole('button', { name: /Изображения/ }))
+    expect(screen.getByText('pasted.png')).toBeInTheDocument()
+    expect(apiMocks.createJob).not.toHaveBeenCalled()
+  })
+
+  it('leaves text fields and PDF-only tools alone when pasting', () => {
+    window.history.replaceState({}, '', '/convert/pdf')
+    const { container } = render(<App />)
+    const file = new File(['image'], 'pasted.png', { type: 'image/png' })
+    fireEvent.paste(document.body, { clipboardData: { files: [file] } })
+    expect(screen.queryByText('pasted.png')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Увеличить' }))
+    fireEvent.paste(container.querySelector('input[type="range"]')!, { clipboardData: { files: [file] } })
+    expect(screen.queryByText('pasted.png')).not.toBeInTheDocument()
   })
 
   it('waits before uploading a single file and lets the user cancel', async () => {
@@ -353,11 +375,11 @@ describe('App', () => {
 
   it('compares original and upscaled image and highlights a completed job', async () => {
     apiMocks.createJob.mockResolvedValue({
-      jobId: 'job-ready', token: 'capability-token-123456789', expiresAt: '2026-07-11T03:00:00Z',
+      jobId: 'job-ready', token: 'capability-token-123456789', expiresAt: '2099-07-11T03:00:00Z',
     })
     apiMocks.getJob.mockResolvedValue({
       jobId: 'job-ready', operation: 'upscale', status: 'succeeded', progress: 1, total: 1,
-      createdAt: new Date().toISOString(), expiresAt: '2026-07-11T03:00:00Z', resultName: 'upscaled.png', resultType: 'image/png',
+      createdAt: new Date().toISOString(), expiresAt: '2099-07-11T03:00:00Z', resultName: 'upscaled.png', resultType: 'image/png',
     })
     apiMocks.fetchResult.mockResolvedValue(new Blob(['result'], { type: 'image/png' }))
     const { container } = render(<App />)
@@ -372,6 +394,13 @@ describe('App', () => {
     expect(screen.getByAltText('До').parentElement).toHaveStyle({ clipPath: 'inset(0 25% 0 0)' })
     expect(screen.getByAltText('После').parentElement).toHaveStyle({ clipPath: 'inset(0 0 0 75%)' })
     expect(screen.getByRole('button', { name: /Скачать результат/ })).toHaveClass('is-ready')
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    try {
+      fireEvent.click(screen.getByRole('button', { name: /Скачать результат/ }))
+      expect(click).toHaveBeenCalledOnce()
+      expect(click.mock.instances[0]).toHaveProperty('download', 'upscaled.png')
+      expect(apiMocks.fetchResult).toHaveBeenCalledOnce()
+    } finally { click.mockRestore() }
     expect(document.title).toBe('✓ Результат готов — GPTHub Tools')
     expect(document.querySelector('link[rel~="icon"]')?.getAttribute('href')).toMatch(/^data:image\/svg\+xml,/)
   })
@@ -400,6 +429,42 @@ describe('App', () => {
       expect(stored.upscale.capability.jobId).toBe('upscale-job')
       expect(stored.remove.capability.jobId).toBe('remove-job')
     })
+  })
+
+  it('never sends overlapping status checks for a slow job and detaches on unmount', async () => {
+    localStorage.setItem('gpthub-tracked-jobs-v1', JSON.stringify({
+      upscale: {
+        capability: { jobId: 'slow', token: 'test-token', expiresAt: '2099-07-11T03:00:00Z' },
+        tab: 'upscale', operation: 'upscale', fileCount: 1, submittedAt: Date.now(), job: null,
+      },
+    }))
+    apiMocks.getJob.mockReturnValueOnce(new Promise(() => {}))
+    vi.useFakeTimers()
+    try {
+      const { unmount } = render(<App />)
+      await act(async () => { await vi.advanceTimersByTimeAsync(4500) })
+      expect(apiMocks.getJob).toHaveBeenCalledOnce()
+      const signal = apiMocks.getJob.mock.calls[0][1] as AbortSignal
+      expect(signal.aborted).toBe(false)
+      unmount()
+      expect(signal.aborted).toBe(true)
+    } finally { vi.useRealTimers() }
+  })
+
+  it('removes a stale completed job if the preview is no longer available', async () => {
+    const expiresAt = '2099-07-11T03:00:00Z'
+    localStorage.setItem('gpthub-tracked-jobs-v1', JSON.stringify({
+      upscale: {
+        capability: { jobId: 'gone', token: 'test-token', expiresAt },
+        tab: 'upscale', operation: 'upscale', fileCount: 1, submittedAt: Date.now(),
+        job: { jobId: 'gone', status: 'succeeded', resultType: 'image/png', expiresAt },
+      },
+    }))
+    apiMocks.fetchResult.mockRejectedValueOnce({ code: 'JOB_NOT_FOUND' })
+    render(<App />)
+    await waitFor(() => expect(screen.queryByText('Результат готов')).not.toBeInTheDocument())
+    expect(apiMocks.fetchResult).toHaveBeenCalledOnce()
+    expect(localStorage.getItem('gpthub-result-v1:gone:1')).toBeNull()
   })
 
   it('restores a completed task and marks its tool tab as ready', async () => {

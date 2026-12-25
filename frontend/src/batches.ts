@@ -153,7 +153,7 @@ export async function runQueue(initial: Queue, signal: AbortSignal, publish: (qu
     try {
       while (!signal.aborted && part.job?.status !== 'succeeded') {
         report('process')
-        const job = await getJob(capability)
+        const job = await getJob(capability, signal)
         part.job = job
         if (part.receipt) recordStatus(part.receipt, job)
         if (job.status === 'failed' || job.status === 'cancelled') {
@@ -165,11 +165,12 @@ export async function runQueue(initial: Queue, signal: AbortSignal, publish: (qu
       }
       if (!signal.aborted && part.job?.status === 'succeeded') {
         report('download')
-        const blob = await fetchResult(capability)
+        const blob = await fetchResult(capability, signal)
         part.result = { blob, name: part.job.resultName || 'result' }
         part.capability = undefined
       }
     } catch (caught) {
+      if (signal.aborted) break
       const problem = caught as Error & { code?: string }
       part.error = { code: problem.code, message: problem.message }
       if (problem.code === 'JOB_NOT_FOUND') {

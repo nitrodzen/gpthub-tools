@@ -124,39 +124,45 @@ export function Results({ language }: { language: Language }) {
 
   useEffect(() => {
     if (!open) return
-    let stopped = false
+    const controller = new AbortController()
+    const { signal } = controller
     let timer: number
     const checked = new Set<string>()
     async function refresh() {
       let failed = false
-      for (const item of receipts()) {
-        const id = item.capability.jobId
-        if (stopped) return
-        if (checked.has(id)) continue
-        try {
-          const job = await getJob(item.capability)
-          if (stopped) return
-          if (job.status === 'succeeded' || job.status === 'failed') checked.add(id)
-          recordStatus(item, job)
-          setJobs(previous => ({ ...previous, [id]: job }))
-        } catch (caught) {
-          if (['JOB_NOT_FOUND', 'FORBIDDEN'].includes((caught as { code?: string }).code || '')) forget(item)
-          else failed = true
-        }
-        await new Promise(resolve => window.setTimeout(resolve, 300))
+      const pending = receipts().filter(item => !checked.has(item.capability.jobId))
+      // Check two at a time, newest first. Keep a gap between pairs to avoid
+      // flooding the API when reopening a large batch.
+      for (let i = 0; i < pending.length && !signal.aborted; i += 2) {
+        if (i) await new Promise(resolve => window.setTimeout(resolve, 300))
+        if (signal.aborted) return
+        await Promise.all(pending.slice(i, i + 2).map(async item => {
+          const id = item.capability.jobId
+          try {
+            const job = await getJob(item.capability, signal)
+            if (signal.aborted) return
+            if (job.status === 'succeeded' || job.status === 'failed') checked.add(id)
+            recordStatus(item, job)
+            setJobs(previous => ({ ...previous, [id]: job }))
+          } catch (caught) {
+            if (signal.aborted) return
+            if (['JOB_NOT_FOUND', 'FORBIDDEN'].includes((caught as { code?: string }).code || '')) forget(item)
+            else failed = true
+          }
+        }))
       }
-      if (!stopped) {
+      if (!signal.aborted) {
         setUnavailable(failed)
         setItems(receipts())
         timer = window.setTimeout(refresh, 4500)
       }
     }
     void refresh()
-    return () => { stopped = true; window.clearTimeout(timer) }
+    return () => { controller.abort(); window.clearTimeout(timer) }
   }, [open])
 
   return <>
-    <button className="results-trigger" aria-haspopup="dialog" aria-label={label} onClick={() => {
+    <button className="results-trigger" aria-haspopup="dialog" aria-label={label} title={label} onClick={() => {
       setItems(receipts())
       setOpen(true)
       dialog.current?.showModal()

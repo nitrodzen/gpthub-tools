@@ -1,12 +1,19 @@
 import { Results } from './Results'
 import { canRestore, forget, preference, receipts, recordStatus, remember, store, type Receipt } from './resultHistory'
-import { BatchPanel, save } from './BatchPanel'
+import { BatchPanel, save, saveUrl } from './BatchPanel'
 import { canLeave, newQueue, running, runQueue, splitBatches, submitWhenReady, type Queue } from './batches'
-import QrTool from './QrTool'
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
+import { ToolIcon, UploadArt } from './ToolIcons'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { cancelJob, fetchResult, getJob, type Job, type JobCapability, type Operation } from './api'
 import { getCopy, type Language } from './i18n'
 import { ImageComparison, ModelExplorer, ModelPicker } from './ImageLab'
+
+const QrTool = lazy(() => import('./QrTool').catch(() => ({
+  default: ({ ru }: { ru: boolean }) => <p role="alert">
+    {ru ? 'Не удалось загрузить генератор QR-кодов. ' : 'Could not load the QR generator. '}
+    <a href="/qr">{ru ? 'Попробовать ещё раз' : 'Try again'}</a>
+  </p>,
+})))
 
 type Tab = 'qr' | 'upscale' | 'remove' | 'studio' | 'convert'
 type ConvertMode = 'images' | 'documents' | 'pdf'
@@ -30,7 +37,6 @@ type TrackedJob = {
   job: Job | null
   error: FormError | null
   resultUrl: string | null
-  previewLoading: boolean
   seen: boolean
 }
 type TrackedJobs = Partial<Record<Tab, TrackedJob>>
@@ -95,7 +101,6 @@ function readTrackedJobs(): TrackedJobs {
         job: entry.job || null,
         error: entry.error || null,
         resultUrl: null,
-        previewLoading: false,
         seen: Boolean(entry.seen),
       }
     }
@@ -302,14 +307,32 @@ function FileDrop({ files, accept, onAdd, copy }: { files: File[]; accept: strin
   const input = useRef<HTMLInputElement>(null)
   const [dragging, setDragging] = useState(false)
 
+  const image = accept.includes('.png')
+  const mixed = image && accept.includes('.pdf')
+  const formats = accept.split(',').filter(ext => ext !== '.jpeg' && ext !== '.tif').map(ext => ext.slice(1).toUpperCase()).join(' · ')
   const choose = () => input.current?.click()
+  useEffect(() => {
+    if (!image) return
+    const paste = (event: ClipboardEvent) => {
+      if (event.defaultPrevented || document.querySelector('dialog[open]')) return
+      if (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable]')) return
+      const images = Array.from(event.clipboardData?.files || []).filter(file =>
+        /^image\/(png|jpeg|webp|heic|heif|tiff|bmp)$/i.test(file.type))
+      if (images.length) {
+        event.preventDefault()
+        onAdd(images)
+      }
+    }
+    document.addEventListener('paste', paste)
+    return () => document.removeEventListener('paste', paste)
+  }, [image, onAdd])
   return (
     <div
-      className={`dropzone ${dragging ? 'is-dragging' : ''}`}
+      className={`dropzone ${dragging ? 'is-dragging' : ''} ${files.length ? 'has-files' : ''}`}
       role="button"
       tabIndex={0}
       onClick={choose}
-      onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') choose() }}
+      onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); choose() } }}
       onDragOver={(event) => { event.preventDefault(); setDragging(true) }}
       onDragLeave={() => setDragging(false)}
       onDrop={(event) => {
@@ -317,7 +340,7 @@ function FileDrop({ files, accept, onAdd, copy }: { files: File[]; accept: strin
         setDragging(false)
         onAdd(Array.from(event.dataTransfer.files))
       }}
-      aria-label={copy.drop}
+      aria-label={files.length ? copy.addMore : copy.browse} aria-describedby="file-hint"
     >
       <input
         ref={input}
@@ -330,10 +353,14 @@ function FileDrop({ files, accept, onAdd, copy }: { files: File[]; accept: strin
           event.target.value = ''
         }}
       />
-      <span className="drop-icon"><UploadIcon /></span>
-      <strong>{copy.drop}</strong>
-      <span>{copy.browse}</span>
-      <small>{copy.limits}</small>
+      {!files.length && <UploadArt image={image} />}
+      {!files.length && <strong>{copy.drop}</strong>}
+      <span className="choose-files"><UploadIcon />{files.length ? copy.addMore : copy.browse}</span>
+      <small id="file-hint">
+        <span>{formats}</span>
+        <span>{mixed ? copy.limits : image ? copy.imageLimit : copy.documentLimit}</span>
+      </small>
+      {image && !files.length && <span className="paste-hint">{copy.paste} <kbd>{/Mac/i.test(navigator.platform) ? '⌘' : 'Ctrl'} + V</kbd></span>}
       {files.length > 0 && <span className="file-count">{files.length}</span>}
     </div>
   )
@@ -350,7 +377,7 @@ function FileList({ files, setFiles, copy }: { files: File[]; setFiles: (files: 
   }
   return (
     <div className="file-list">
-      <div className="file-list-head"><span>{files.length} files</span><button className="text-button" onClick={() => setFiles([])}>{copy.clear}</button></div>
+      <div className="file-list-head"><span>{copy.fileCount} {files.length} · {formatBytes(files.reduce((sum, file) => sum + file.size, 0))}</span><button className="text-button" onClick={() => setFiles([])}>{copy.clear}</button></div>
       {files.map((file, index) => (
         <div className="file-row" key={`${file.name}-${file.size}-${file.lastModified}-${index}`}>
           <span className="file-index">{index + 1}</span>
@@ -423,7 +450,7 @@ export default function App() {
   const uploads = useRef<Partial<Record<Tab, AbortController>>>({})
   const trackedJobsRef = useRef<TrackedJobs>(trackedJobs)
   const tabRef = useRef<Tab>(tab)
-  const previewFetchesRef = useRef(new Set<string>())
+  const previews = useRef(new Map<string, Promise<Blob>>())
   const initialTitleRef = useRef(document.title)
   const initialFaviconRef = useRef<string | null>(null)
   const notifiedJobIdsRef = useRef(new Set<string>())
@@ -438,10 +465,12 @@ export default function App() {
   const readyCountByTab = (target: Tab) => unreadReadyJobs.filter((entry) => entry.tab === target).length
     + Number(queues[target]?.phase === 'done' && target !== tab)
   const pollableJobsKey = Object.values(trackedJobs)
-    .filter((entry): entry is TrackedJob => Boolean(entry && (isRunning(entry.job) || (entry.tab === tab && entry.job?.status === 'succeeded' && entry.job.resultType?.startsWith('image/') && entry.fileCount === 1 && !entry.resultUrl))))
-    .map((entry) => `${entry.capability.jobId}:${entry.job?.status || 'pending'}`)
+    .filter((entry): entry is TrackedJob => Boolean(entry && isRunning(entry.job)))
+    .map(entry => entry.capability.jobId)
     .sort()
     .join('|')
+  const preview = visibleJob?.status === 'succeeded' && visibleJob.resultType?.startsWith('image/')
+    && visibleTrackedJob?.fileCount === 1 && !visibleTrackedJob.resultUrl ? visibleTrackedJob.capability : null
 
   const originalUrl = useMemo(() => {
     if (visibleTrackedJob?.sourceFiles.length !== 1 || !visibleTrackedJob.sourceFiles[0].type.startsWith('image/')) return null
@@ -488,7 +517,6 @@ export default function App() {
       ...entry,
       sourceFiles: [],
       resultUrl: null,
-      previewLoading: false,
     }]))
     store(TRACKED_JOBS_STORAGE_KEY, JSON.stringify(persisted))
   }, [trackedJobs])
@@ -531,82 +559,91 @@ export default function App() {
     return () => window.clearInterval(timer)
   }, [hasRunningJobs])
 
+  const forgetExpired = useCallback((entry: TrackedJob) => {
+    if (entry.receipt) forget(entry.receipt)
+    setTrackedJobs(jobs => {
+      if (jobs[entry.tab]?.capability.jobId !== entry.capability.jobId) return jobs
+      const next = { ...jobs }
+      delete next[entry.tab]
+      return next
+    })
+  }, [])
+
   useEffect(() => {
     if (!pollableJobsKey) return
-    let stopped = false
-    const poll = async () => {
-      const entries = Object.entries(trackedJobsRef.current) as [Tab, TrackedJob][]
-      await Promise.all(entries.map(async ([jobTab, entry]) => {
-        const shouldPollStatus = isRunning(entry.job)
-        const shouldLoadPreview = entry.job?.status === 'succeeded'
-          && jobTab === tabRef.current
-          && entry.job.resultType?.startsWith('image/')
-          && entry.fileCount === 1
-          && !entry.resultUrl
-          && !previewFetchesRef.current.has(entry.capability.jobId)
-        if (!shouldPollStatus && !shouldLoadPreview) return
-        try {
-          const current = shouldPollStatus ? await getJob(entry.capability) : entry.job!
-          if (stopped) return
-          if (entry.receipt && current) recordStatus(entry.receipt, current)
-          const isCurrentTab = jobTab === tabRef.current
-          if (current.status === 'succeeded' && shouldLoadPreview) {
-            previewFetchesRef.current.add(entry.capability.jobId)
-            setTrackedJobs((jobs) => {
-              const latest = jobs[jobTab]
-              if (!latest || latest.capability.jobId !== entry.capability.jobId) return jobs
-              return { ...jobs, [jobTab]: { ...latest, job: current, error: null, previewLoading: true, seen: latest.seen || isCurrentTab } }
-            })
-            try {
-              const blob = await fetchResult(entry.capability)
-              if (stopped) return
-              const resultUrl = URL.createObjectURL(blob)
-              setTrackedJobs((jobs) => {
-                const latest = jobs[jobTab]
-                if (!latest || latest.capability.jobId !== entry.capability.jobId) {
-                  URL.revokeObjectURL(resultUrl)
-                  return jobs
-                }
-                return { ...jobs, [jobTab]: { ...latest, job: current, resultUrl, previewLoading: false, seen: latest.seen || isCurrentTab } }
-              })
-            } catch {
-              setTrackedJobs((jobs) => {
-                const latest = jobs[jobTab]
-                return !latest || latest.capability.jobId !== entry.capability.jobId ? jobs : { ...jobs, [jobTab]: { ...latest, previewLoading: false } }
-              })
-            } finally {
-              previewFetchesRef.current.delete(entry.capability.jobId)
-            }
-            return
-          }
-          setTrackedJobs((jobs) => {
-            const latest = jobs[jobTab]
-            if (!latest || latest.capability.jobId !== entry.capability.jobId) return jobs
-            return { ...jobs, [jobTab]: { ...latest, job: current, error: null, seen: latest.seen || (current.status === 'succeeded' && isCurrentTab) } }
-          })
-        } catch (caught) {
-          const problem = caught as Error & { code?: string }
-          if (['JOB_NOT_FOUND', 'FORBIDDEN'].includes(problem.code || '')) {
-            if (entry.receipt) forget(entry.receipt)
-            setTrackedJobs(jobs => {
-              if (jobs[jobTab]?.capability.jobId !== entry.capability.jobId) return jobs
-              const next = { ...jobs }
-              delete next[jobTab]
-              return next
-            })
-            return
-          }
-          setTrackedJobs((jobs) => {
-            const latest = jobs[jobTab]
-            return !latest || latest.capability.jobId !== entry.capability.jobId ? jobs : { ...jobs, [jobTab]: { ...latest, error: { message: problem.message, code: problem.code } } }
-          })
-        }
-      }))
+    const controller = new AbortController()
+    const { signal } = controller
+    // Each tool advances independently. Slow responses never overlap for one job.
+    const timers = new Map<Tab, number>()
+    const poll = async (entry: TrackedJob) => {
+      const jobTab = entry.tab
+      const id = entry.capability.jobId
+      if (signal.aborted || trackedJobsRef.current[jobTab]?.capability.jobId !== id) return
+      let delay = 1200
+      try {
+        const job = await getJob(entry.capability, signal)
+        if (signal.aborted) return
+        if (entry.receipt) recordStatus(entry.receipt, job)
+        const seen = job.status === 'succeeded' && jobTab === tabRef.current
+        setTrackedJobs(jobs => {
+          const latest = jobs[jobTab]
+          if (!latest || latest.capability.jobId !== id) return jobs
+          return { ...jobs, [jobTab]: { ...latest, job, error: null, seen: latest.seen || seen } }
+        })
+        if (!isRunning(job)) return
+      } catch (caught) {
+        if (signal.aborted) return
+        const problem = caught as Error & { code?: string }
+        if (['JOB_NOT_FOUND', 'FORBIDDEN'].includes(problem.code || '')) return forgetExpired(entry)
+        delay = 5000
+        setTrackedJobs(jobs => {
+          const latest = jobs[jobTab]
+          if (!latest || latest.capability.jobId !== id) return jobs
+          return { ...jobs, [jobTab]: { ...latest, error: { message: problem.message, code: problem.code } } }
+        })
+      }
+      timers.set(jobTab, window.setTimeout(() => void poll(entry), delay))
     }
-    void poll()
-    const timer = window.setInterval(() => { void poll() }, 1200)
-    return () => { stopped = true; window.clearInterval(timer) }
-  }, [pollableJobsKey])
+    for (const entry of Object.values(trackedJobsRef.current)) {
+      if (entry && isRunning(entry.job)) void poll(entry)
+    }
+    return () => {
+      controller.abort()
+      timers.forEach(timer => window.clearTimeout(timer))
+    }
+  }, [pollableJobsKey, forgetExpired])
+
+  // Only load the visible image once. A download clicked while it is in flight
+  // can share the same request. The job owns the URL until replaced or expired.
+  useEffect(() => {
+    if (!preview) return
+    const entry = trackedJobsRef.current[tab]
+    if (!entry || entry.capability.jobId !== preview.jobId) return
+    let stopped = false
+    const id = preview.jobId
+    const pending = previews.current
+    let request = pending.get(id)
+    if (!request) {
+      request = fetchResult(preview).finally(() => pending.delete(id))
+      pending.set(id, request)
+    }
+    void request.then(blob => {
+      if (stopped || trackedJobsRef.current[tab]?.capability.jobId !== id) return
+      const resultUrl = URL.createObjectURL(blob)
+      setTrackedJobs(jobs => {
+        const latest = jobs[tab]
+        if (!latest || latest.capability.jobId !== id) {
+          URL.revokeObjectURL(resultUrl)
+          return jobs
+        }
+        return { ...jobs, [tab]: { ...latest, resultUrl } }
+      })
+    }).catch(caught => {
+      if (!stopped && ['JOB_NOT_FOUND', 'FORBIDDEN'].includes(caught?.code)) forgetExpired(entry)
+      // An unavailable preview must not prevent a manual download.
+    })
+    return () => { stopped = true }
+  }, [preview, tab, forgetExpired])
 
   useEffect(() => {
     setTrackedJobs((jobs) => {
@@ -617,6 +654,7 @@ export default function App() {
   }, [tab])
 
   const navigateTab = (next: Tab) => {
+    if (next === tab) return
     setTab(next)
     setMode('images')
     window.history.pushState({}, '', routeForTab[next])
@@ -624,6 +662,7 @@ export default function App() {
   }
 
   const navigateMode = (next: ConvertMode) => {
+    if (tab === 'convert' && next === mode) return
     setMode(next)
     if (next === 'documents') {
       setDocumentAction(DEFAULT_DOCUMENT_ACTION)
@@ -635,6 +674,7 @@ export default function App() {
   }
 
   const navigateDocumentAction = (next: DocumentAction) => {
+    if (next === documentAction) return
     setDocumentAction(next)
     window.history.pushState({}, '', `/convert/documents/${next}`)
     resetForm()
@@ -645,11 +685,11 @@ export default function App() {
     setError(null)
   }
 
-  const addFiles = (incoming: File[]) => {
+  const addFiles = useCallback((incoming: File[]) => {
     if (!incoming.length) return
     setFiles(current => [...current, ...incoming])
     setError(null)
-  }
+  }, [])
 
   let operation: Operation = 'upscale'
   if (tab === 'remove') operation = 'remove-background'
@@ -804,7 +844,6 @@ export default function App() {
             job: null,
             error: null,
             resultUrl: null,
-            previewLoading: false,
             seen: false,
           },
         }
@@ -841,18 +880,17 @@ export default function App() {
   const download = async () => {
     if (!visibleTrackedJob || !visibleJob) return
     try {
-      const blob = await fetchResult(visibleTrackedJob.capability)
-      save({ blob, name: visibleJob.resultName || 'result' })
+      const name = visibleJob.resultName || 'result'
+      if (visibleTrackedJob.resultUrl && Date.parse(visibleJob.expiresAt) > Date.now()) {
+        saveUrl(visibleTrackedJob.resultUrl, name)
+        return
+      }
+      const blob = await (previews.current.get(visibleTrackedJob.capability.jobId) ?? fetchResult(visibleTrackedJob.capability))
+      save({ blob, name })
     } catch (caught) {
       const code = (caught as { code?: string }).code
       if (code === 'JOB_NOT_FOUND' || code === 'FORBIDDEN') {
-        if (visibleTrackedJob.receipt) forget(visibleTrackedJob.receipt)
-        setTrackedJobs(jobs => {
-          if (jobs[tab]?.capability.jobId !== visibleTrackedJob.capability.jobId) return jobs
-          const next = { ...jobs }
-          delete next[tab]
-          return next
-        })
+        forgetExpired(visibleTrackedJob)
         setError({ message: language === 'ru' ? 'Время хранения результата истекло.' : 'The result has expired.' })
       } else {
         window.alert(language === 'ru' ? 'Не удалось скачать результат. Попробуйте ещё раз.' : 'Download failed. Please try again.')
@@ -892,6 +930,7 @@ export default function App() {
   const localizedError = visibleJob?.operation === 'pdf-split' && rangeError?.pdfIndex && rangeError.pageCount
     ? copy.invalidPdfRange.replace('{index}', String(rangeError.pdfIndex)).replace('{pages}', String(rangeError.pageCount))
     : visibleError?.code ? copy.errors[visibleError.code] || visibleError.message : visibleError?.message
+  const reconnecting = visibleBusy && visibleError?.code === 'NETWORK_ERROR'
   const localizedWarnings = (visibleJob?.warnings || []).map((warning) => copy.warnings[warning.code] || warning.message || warning.code)
   const startedAt = visibleJob?.createdAt ? Date.parse(visibleJob.createdAt) : visibleTrackedJob?.submittedAt
   const elapsedSeconds = startedAt ? Math.max(0, Math.floor((clock - startedAt) / 1000)) : 0
@@ -928,35 +967,38 @@ export default function App() {
           <span className="brand-mark"><SparkIcon /></span>
           <span><strong>GPTHub Tools</strong><small>{copy.brandTag}</small></span>
         </a>
-        <div className="header-actions">
-          <Results language={language} />
-          <button className="icon-button" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} title={copy.theme} aria-label={copy.theme}><SunIcon /></button>
-          <button className="language-button" onClick={() => setLanguage(language === 'ru' ? 'en' : 'ru')}>{copy.language}</button>
-        </div>
-      </header>
-
-      <main>
-        <nav className="tabs" aria-label="Tools">
+        <nav className="tabs" aria-label={language === 'ru' ? 'Инструменты' : 'Tools'}>
           {(['upscale', 'remove', 'studio', 'convert', 'qr'] as Tab[]).map((item) => (
             (() => {
               const label = item === 'qr' ? 'QR' : item === 'studio' ? (language === 'ru' ? 'Комбо' : 'Combo') : item === 'upscale' ? copy.upscale : item === 'remove' ? copy.remove : copy.convert
               const readyCount = readyCountByTab(item)
               return <button
                 key={item}
+                aria-current={tab === item ? 'page' : undefined}
                 className={tab === item ? 'active' : ''}
                 aria-label={readyCount ? `${label}: ${copy.tabReadyBadge.replace('{count}', String(readyCount))}` : label}
                 onClick={() => navigateTab(item)}
               >
-                <span className="tab-icon">{item === 'upscale' ? '↗' : item === 'remove' ? '◐' : '⇄'}</span>
+                <ToolIcon name={item} />
                 <span className="tab-label">{label}</span>
+                {item === 'remove' && <span className="tab-short">{language === 'ru' ? 'Фон' : 'BG'}</span>}
                 {readyCount > 0 && <span className="tab-ready-badge" aria-hidden="true">✓ {readyCount}</span>}
               </button>
             })()
           ))}
         </nav>
+        <div className="header-actions">
+          <Results language={language} />
+          <button className="icon-button" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} title={copy.theme} aria-label={copy.theme}><SunIcon /></button>
+          <button className="language-button" aria-label={copy.language} onClick={() => setLanguage(language === 'ru' ? 'en' : 'ru')}>
+            <span className="language-full">{copy.language}</span>
+            <span className="language-short">{language === 'ru' ? 'EN' : 'RU'}</span>
+          </button>
+        </div>
+      </header>
 
+      <main>
         <section className="hero-copy">
-          <span className="eyebrow">GPTHUB / FILE LAB</span>
           <h1>{title}</h1>
           <p>{lead}</p>
         </section>
@@ -964,7 +1006,8 @@ export default function App() {
         {tab === 'convert' && (
           <div className="mode-switcher">
             {(['images', 'documents', 'pdf'] as ConvertMode[]).map((item) => (
-              <button key={item} className={mode === item ? 'active' : ''} onClick={() => navigateMode(item)}>
+              <button key={item} aria-pressed={mode === item} className={mode === item ? 'active' : ''} onClick={() => navigateMode(item)}>
+                <ToolIcon name={item} />
                 <strong>{item === 'images' ? copy.images : item === 'documents' ? copy.documents : copy.pdf}</strong>
                 <small>{item === 'images' ? copy.imageHelp : item === 'documents' ? copy.documentHelp : copy.pdfHelp}</small>
               </button>
@@ -977,7 +1020,7 @@ export default function App() {
             {([
               ['pdf-merge', copy.merge], ['pdf-split', copy.split], ['images-to-pdf', copy.imagesToPdf], ['pdf-to-images', copy.pdfToImages],
             ] as [PdfAction, string][]).map(([value, label]) => (
-              <button key={value} className={pdfAction === value ? 'active' : ''} onClick={() => { setPdfAction(value); resetForm() }}>{label}</button>
+              <button key={value} aria-pressed={pdfAction === value} className={pdfAction === value ? 'active' : ''} onClick={() => { if (pdfAction !== value) { setPdfAction(value); resetForm() } }}>{label}</button>
             ))}
           </div>
         )}
@@ -993,10 +1036,13 @@ export default function App() {
           </div>
         )}
 
-        {tab === 'qr' ? <QrTool ru={language === 'ru'}/> : <><section className="workspace-card">
+        {tab === 'qr' ? <Suspense fallback={<p role="status">{language === 'ru' ? 'Загружаем генератор…' : 'Loading generator…'}</p>}>
+          <QrTool ru={language === 'ru'} />
+        </Suspense> : <><section className="workspace-card">
           {queue && <BatchPanel key={tab + batchKey} queue={queue} language={language} stop={() => controllers.current[tab]?.abort()} retry={() => startQueue(tab, queue)} />}
           <div className="workspace-grid">
             <div className="upload-column">
+              <div className="settings-head"><span>01</span><strong>{copy.files}</strong></div>
               <FileDrop files={files} accept={accept} onAdd={addFiles} copy={copy} />
               {batches.length > 1 && !queueActive && <div className="notice" role="status"><p>
                 {copy.batchHint.replace('{files}', String(files.length)).replace('{batches}', String(batches.length))} {copy.keepOpen}
@@ -1046,8 +1092,8 @@ export default function App() {
               <small>{copy.keepOpen}</small>
             </div>
             <button className="cancel-button" onClick={() => uploads.current[tab]?.abort()}>{copy.cancel}</button>
-          </div> : (isSubmittingHere || visibleBusy || visibleJob || localizedError) && <div className={`job-panel ${visibleJob?.status === 'succeeded' ? 'success' : localizedError ? 'failure' : ''}`}>
-            {localizedError ? <><span className="status-icon">!</span><div><strong>{copy.failed}</strong><p>{localizedError}</p></div><div className="job-actions">{visibleTrackedJob && isRunning(visibleJob) ? <button className="cancel-button" onClick={() => void cancel()} disabled={cancelling}>{cancelling ? copy.cancelling : copy.cancel}</button> : null}</div></> : <><span className="status-icon">{visibleJob?.status === 'succeeded' ? '✓' : '···'}</span><div className="job-copy"><strong>{visibleJob?.status === 'succeeded' ? copy.ready : cancelling ? copy.cancelling : isSubmittingHere ? copy.uploading : visibleJob?.status === 'running' ? copy.running : copy.queued}</strong><div className="progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progressPercent}><span style={{ width: `${progressPercent}%` }} /></div>{progressMeta && <small className="progress-meta">{progressMeta}</small>}{visibleTrackedJob && !isSubmittingHere && <small>{visibleTrackedJob.receipt ? copy.canClose : copy.noStorage}</small>}{visibleJob?.resultName && <small>{visibleJob.resultName}</small>}{localizedWarnings.length > 0 && <div className="job-warnings" role="status" aria-label={copy.warningsTitle}><small className="job-warnings-title">{copy.warningsTitle}</small><ul>{localizedWarnings.map((warning, index) => <li key={`${warning}-${index}`}><span aria-hidden="true">!</span>{warning}</li>)}</ul></div>}</div><div className="job-actions">{visibleJob?.status === 'succeeded' ? <button className="download-button is-ready" onClick={() => void download()}>{copy.download} ↓</button> : visibleTrackedJob ? <button className="cancel-button" onClick={() => void cancel()} disabled={cancelling}>{cancelling ? copy.cancelling : copy.cancel}</button> : null}</div></>}
+          </div> : (isSubmittingHere || visibleBusy || visibleJob || localizedError) && <div className={`job-panel ${visibleJob?.status === 'succeeded' ? 'success' : localizedError && !reconnecting ? 'failure' : ''}`}>
+            {localizedError ? <><span className="status-icon">!</span><div><strong>{reconnecting ? copy.reconnecting : copy.failed}</strong><p>{reconnecting ? copy.retryStatus : localizedError}</p></div><div className="job-actions">{visibleTrackedJob && isRunning(visibleJob) ? <button className="cancel-button" onClick={() => void cancel()} disabled={cancelling}>{cancelling ? copy.cancelling : copy.cancel}</button> : null}</div></> : <><span className="status-icon">{visibleJob?.status === 'succeeded' ? '✓' : '···'}</span><div className="job-copy"><strong>{visibleJob?.status === 'succeeded' ? copy.ready : cancelling ? copy.cancelling : isSubmittingHere ? copy.uploading : visibleJob?.status === 'running' ? copy.running : copy.queued}</strong><div className="progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progressPercent}><span style={{ width: `${progressPercent}%` }} /></div>{progressMeta && <small className="progress-meta">{progressMeta}</small>}{visibleTrackedJob && !isSubmittingHere && <small>{visibleTrackedJob.receipt ? copy.canClose : copy.noStorage}</small>}{visibleJob?.resultName && <small>{visibleJob.resultName}</small>}{localizedWarnings.length > 0 && <div className="job-warnings" role="status" aria-label={copy.warningsTitle}><small className="job-warnings-title">{copy.warningsTitle}</small><ul>{localizedWarnings.map((warning, index) => <li key={`${warning}-${index}`}><span aria-hidden="true">!</span>{warning}</li>)}</ul></div>}</div><div className="job-actions">{visibleJob?.status === 'succeeded' ? <button className="download-button is-ready" onClick={() => void download()}>{copy.download} ↓</button> : visibleTrackedJob ? <button className="cancel-button" onClick={() => void cancel()} disabled={cancelling}>{cancelling ? copy.cancelling : copy.cancel}</button> : null}</div></>}
           </div>}
 
           {originalUrl && visibleTrackedJob?.resultUrl && <ImageComparison before={originalUrl} after={visibleTrackedJob.resultUrl} language={language} />}
@@ -1055,7 +1101,12 @@ export default function App() {
 
         </section>
 
-        <div className="privacy-note"><span>⌁</span><p>{copy.privacy}</p></div></>}
+        <div className="privacy-note">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M12 2 4 5v6c0 5 4 9 8 11 4-2 8-6 8-11V5zM8.5 12l2.5 2.5 5-5" />
+          </svg>
+          <p>{copy.privacy}</p>
+        </div></>}
       </main>
 
       <footer><span>© {new Date().getFullYear()} GPTHub Tools</span><div><a href="https://github.com/nitrodzen/gpthub-tools/blob/main/docs/IMAGE_LAB.md" target="_blank" rel="noreferrer">{language === 'ru' ? 'Модели и авторы' : 'Models and credits'}</a><a href="mailto:support@gpthub.ru?subject=GPTHub%20Tools">{copy.support}</a><a href="https://github.com/nitrodzen/gpthub-tools" target="_blank" rel="noreferrer">{copy.github} ↗</a></div></footer>

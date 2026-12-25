@@ -5,11 +5,15 @@ import { getCopy, type Language } from './i18n'
 
 export function save({ blob, name }: Output) {
   const url = URL.createObjectURL(blob)
+  saveUrl(url, name)
+  window.setTimeout(() => URL.revokeObjectURL(url), 30000)
+}
+
+export function saveUrl(url: string, name: string) {
   const anchor = document.createElement('a')
   anchor.href = url
   anchor.download = name
   anchor.click()
-  window.setTimeout(() => URL.revokeObjectURL(url), 30000)
 }
 
 type Props = {
