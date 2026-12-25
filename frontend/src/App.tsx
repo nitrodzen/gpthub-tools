@@ -5,7 +5,7 @@ import { canLeave, newQueue, running, runQueue, splitBatches, submitWhenReady, t
 import { ToolIcon, UploadArt } from './ToolIcons'
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { cancelJob, fetchResult, getJob, type Job, type JobCapability, type Operation } from './api'
-import { getCopy, type Language } from './i18n'
+import { getCopy, queueLabel, type Language } from './i18n'
 import { ImageComparison, ModelExplorer, ModelPicker } from './ImageLab'
 
 const QrTool = lazy(() => import('./QrTool').catch(() => ({
@@ -515,6 +515,8 @@ export default function App() {
   useEffect(() => {
     const persisted = Object.fromEntries(Object.entries(trackedJobs).map(([jobTab, entry]) => [jobTab, {
       ...entry,
+      // Queue ranks are live snapshots. Recheck after reopening this tab.
+      job: entry.job?.status === 'queued' ? { ...entry.job, queuePosition: undefined, waitingForPrevious: undefined } : entry.job,
       sourceFiles: [],
       resultUrl: null,
     }]))
@@ -937,6 +939,12 @@ export default function App() {
   const estimatedSeconds = estimateDuration(visibleTrackedJob?.operation || operation, visibleTrackedJob?.scale || scale, visibleTrackedJob?.fileCount || files.length, visibleTrackedJob?.inputPixels || 0)
   const activeOperation = visibleTrackedJob?.operation || operation
   const variableDuration = ['image-enhance', 'image-pipeline', 'ocr', 'remove-background'].includes(activeOperation) || (activeOperation === 'upscale' && (visibleTrackedJob?.model || model) !== 'standard')
+  const queueStatus = queueLabel(visibleJob, language)
+  const jobTitle = visibleJob?.status === 'succeeded' ? copy.ready
+    : cancelling ? copy.cancelling
+    : isSubmittingHere ? copy.uploading
+    : visibleJob?.status === 'running' ? copy.running
+    : queueStatus ?? copy.checkingStatus
   const progressPercent = visibleJob?.status === 'succeeded'
     ? 100
     : isSubmittingHere
@@ -1093,7 +1101,9 @@ export default function App() {
             </div>
             <button className="cancel-button" onClick={() => uploads.current[tab]?.abort()}>{copy.cancel}</button>
           </div> : (isSubmittingHere || visibleBusy || visibleJob || localizedError) && <div className={`job-panel ${visibleJob?.status === 'succeeded' ? 'success' : localizedError && !reconnecting ? 'failure' : ''}`}>
-            {localizedError ? <><span className="status-icon">!</span><div><strong>{reconnecting ? copy.reconnecting : copy.failed}</strong><p>{reconnecting ? copy.retryStatus : localizedError}</p></div><div className="job-actions">{visibleTrackedJob && isRunning(visibleJob) ? <button className="cancel-button" onClick={() => void cancel()} disabled={cancelling}>{cancelling ? copy.cancelling : copy.cancel}</button> : null}</div></> : <><span className="status-icon">{visibleJob?.status === 'succeeded' ? '✓' : '···'}</span><div className="job-copy"><strong>{visibleJob?.status === 'succeeded' ? copy.ready : cancelling ? copy.cancelling : isSubmittingHere ? copy.uploading : visibleJob?.status === 'running' ? copy.running : copy.queued}</strong><div className="progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progressPercent}><span style={{ width: `${progressPercent}%` }} /></div>{progressMeta && <small className="progress-meta">{progressMeta}</small>}{visibleTrackedJob && !isSubmittingHere && <small>{visibleTrackedJob.receipt ? copy.canClose : copy.noStorage}</small>}{visibleJob?.resultName && <small>{visibleJob.resultName}</small>}{localizedWarnings.length > 0 && <div className="job-warnings" role="status" aria-label={copy.warningsTitle}><small className="job-warnings-title">{copy.warningsTitle}</small><ul>{localizedWarnings.map((warning, index) => <li key={`${warning}-${index}`}><span aria-hidden="true">!</span>{warning}</li>)}</ul></div>}</div><div className="job-actions">{visibleJob?.status === 'succeeded' ? <button className="download-button is-ready" onClick={() => void download()}>{copy.download} ↓</button> : visibleTrackedJob ? <button className="cancel-button" onClick={() => void cancel()} disabled={cancelling}>{cancelling ? copy.cancelling : copy.cancel}</button> : null}</div></>}
+            {localizedError ? <><span className="status-icon">!</span><div><strong>{reconnecting ? copy.reconnecting : copy.failed}</strong><p>{reconnecting ? copy.retryStatus : localizedError}</p></div><div className="job-actions">{visibleTrackedJob && isRunning(visibleJob) ? <button className="cancel-button" onClick={() => void cancel()} disabled={cancelling}>{cancelling ? copy.cancelling : copy.cancel}</button> : null}</div></> : <><span className="status-icon">{visibleJob?.status === 'succeeded' ? '✓' : '···'}</span><div className="job-copy">
+              <strong role="status" className={queueStatus && !cancelling ? 'queue-status' : undefined}>{jobTitle}</strong>
+              <div className="progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progressPercent}><span style={{ width: `${progressPercent}%` }} /></div>{progressMeta && <small className="progress-meta">{progressMeta}</small>}{visibleTrackedJob && !isSubmittingHere && <small>{visibleTrackedJob.receipt ? copy.canClose : copy.noStorage}</small>}{visibleJob?.resultName && <small>{visibleJob.resultName}</small>}{localizedWarnings.length > 0 && <div className="job-warnings" role="status" aria-label={copy.warningsTitle}><small className="job-warnings-title">{copy.warningsTitle}</small><ul>{localizedWarnings.map((warning, index) => <li key={`${warning}-${index}`}><span aria-hidden="true">!</span>{warning}</li>)}</ul></div>}</div><div className="job-actions">{visibleJob?.status === 'succeeded' ? <button className="download-button is-ready" onClick={() => void download()}>{copy.download} ↓</button> : visibleTrackedJob ? <button className="cancel-button" onClick={() => void cancel()} disabled={cancelling}>{cancelling ? copy.cancelling : copy.cancel}</button> : null}</div></>}
           </div>}
 
           {originalUrl && visibleTrackedJob?.resultUrl && <ImageComparison before={originalUrl} after={visibleTrackedJob.resultUrl} language={language} />}

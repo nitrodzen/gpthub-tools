@@ -1,7 +1,7 @@
 import { submitWhenReady } from './batches'
 import { useEffect, useRef, useState } from 'react'
-import { cancelJob, fetchResult, getJob, type JobCapability } from './api'
-import type { Language } from './i18n'
+import { cancelJob, fetchResult, getJob, type Job, type JobCapability } from './api'
+import { queueLabel, type Language } from './i18n'
 
 export const imageModels = [
   { id: 'standard', ru: 'Универсальный', en: 'General', ruHint: 'Текущий Real-ESRGAN · быстро', enHint: 'Original Real-ESRGAN · fast' },
@@ -54,6 +54,7 @@ export function ModelExplorer({ file, model, scale, strength, faceRestoration = 
   const active = useRef<JobCapability | null>(null)
   const pending = useRef<AbortController | null>(null)
   const [waiting, setWaiting] = useState(false)
+  const [queuedJob, setQueuedJob] = useState<Job | null>(null)
   const runningRef = useRef(false)
   const key = `${model}:${scale}:${strength}:${faceRestoration}`
   const selected = cache[key]
@@ -64,7 +65,7 @@ export function ModelExplorer({ file, model, scale, strength, faceRestoration = 
   }, [file])
   useEffect(() => {
     generation.current++
-    setWaiting(false); setCache({}); setError(''); setRunning(false); runningRef.current = false
+    setQueuedJob(null); setWaiting(false); setCache({}); setError(''); setRunning(false); runningRef.current = false
     urls.current.forEach(URL.revokeObjectURL); urls.current = []
     if (active.current) void cancelJob(active.current).catch(() => undefined)
     active.current = null
@@ -96,10 +97,12 @@ export function ModelExplorer({ file, model, scale, strength, faceRestoration = 
       if (current !== generation.current) { await cancelJob(capability); return }
       active.current = capability
       while (current === generation.current) {
-        const job = await getJob(capability)
+        const job = await getJob(capability, controller.signal)
+        if (current !== generation.current) return
+        setQueuedJob(job.status === 'queued' ? job : null)
         if (job.status === 'failed' || job.status === 'cancelled') throw new Error(job.error?.code || 'Preview failed')
         if (job.status === 'succeeded') {
-          const result = await fetchResult(capability)
+          const result = await fetchResult(capability, controller.signal)
           if (current !== generation.current) return
           const url = URL.createObjectURL(result), before = URL.createObjectURL(blob)
           urls.current.push(url, before)
@@ -113,15 +116,24 @@ export function ModelExplorer({ file, model, scale, strength, faceRestoration = 
       if (current === generation.current) setError(language === 'ru' ? 'Не удалось получить пробу. Попробуйте ещё раз; для HEIC можно сначала использовать конвертер.' : 'Preview failed. Try again; HEIC may need conversion first.')
     } finally {
       if (capability) void cancelJob(capability).catch(() => undefined)
-      if (current === generation.current) { active.current = null; setWaiting(false); setRunning(false); runningRef.current = false }
+      if (current === generation.current) { active.current = null; setQueuedJob(null); setWaiting(false); setRunning(false); runningRef.current = false }
     }
   }
   if (!file || scale === 1) return null
+  const queueStatus = queueLabel(queuedJob, language)
+  const ru = language === 'ru'
+  const previewLabel = waiting ? (ru ? 'Ждём свободное место…' : 'Waiting for capacity…')
+    : running ? (ru ? 'Готовим пробу…' : 'Preparing preview…')
+    : selected ? (ru ? `Готово за ${selected.seconds} сек` : `Ready in ${selected.seconds} sec`)
+    : (ru ? 'Проба выбранного режима' : 'Preview selected mode')
   return <section className="model-explorer">
     <strong>{faceRestoration ? (language === 'ru' ? 'Проба дорисовки лица' : 'Preview face reconstruction') : (language === 'ru' ? 'Попробовать на фрагменте' : 'Try a small crop')}</strong>
     <p className="field-help">{faceRestoration ? (language === 'ru' ? 'Проба на уменьшенном фото целиком, чтобы лицо не обрезалось. На полном размере детали могут отличаться.' : 'Uses a small version of the whole photo to keep faces intact. Full-size details may differ.') : (language === 'ru' ? 'Нажмите на нужную область фото, выберите режим и сделайте пробу. Готовые варианты переключаются без повторной обработки.' : 'Click an area of the photo, choose a mode and preview it. Completed previews switch instantly.')}</p>
     {sourceUrl && <div className="crop-selector"><img src={sourceUrl} alt={language === 'ru' ? 'Выбрать фрагмент' : 'Choose a crop'} onClick={event => { if (running || faceRestoration) return; const r = event.currentTarget.getBoundingClientRect(); setCrop({ x: (event.clientX - r.left) / r.width, y: (event.clientY - r.top) / r.height }) }} />{!faceRestoration && <span style={{ left: `${crop.x * 100}%`, top: `${crop.y * 100}%` }}>+</span>}</div>}
-    <button className="preview-button" disabled={running || Boolean(selected)} onClick={() => void preview()}>{waiting ? (language === 'ru' ? 'Ждём свободное место…' : 'Waiting for capacity…') : running ? (language === 'ru' ? 'Готовим пробу…' : 'Preparing preview…') : selected ? (language === 'ru' ? `Готово за ${selected.seconds} сек` : `Ready in ${selected.seconds} sec`) : (language === 'ru' ? 'Проба выбранного режима' : 'Preview selected mode')}</button>
+    <button className={queueStatus ? 'preview-button queue-status' : 'preview-button'} aria-live="polite"
+      disabled={running || Boolean(selected)} onClick={() => void preview()}>
+      {queueStatus ?? previewLabel}
+    </button>
     {error && <p role="alert">{error}</p>}
     {selected?.noFace && <p className="field-help" role="status">{language === 'ru' ? 'На пробе лицо не распознано: показано улучшение без дорисовки лица. Попробуйте полный размер.' : 'No face detected in this preview: showing enhancement without face reconstruction. Try the full image.'}</p>}
     {selected && <ImageComparison before={selected.before} after={selected.url} language={language} />}

@@ -26,6 +26,7 @@ from .followups import dispatch_loop, schedule
 from .image_options import validate_image_options
 from .metrics import metrics
 from .models import ErrorCode, JobCreated, JobFailure, JobStatus, JobView, Operation
+from .queue_position import add_queue_position
 from .security import (
     IMAGE_EXTENSIONS,
     allowed_extensions,
@@ -531,7 +532,10 @@ async def get_job(
     job_id: str,
     token: Annotated[str, Header(alias="X-Capability-Token", min_length=16)],
 ) -> JobView:
-    return record_to_view(await authorized_job(request.app.state.redis, job_id, token))
+    redis = request.app.state.redis
+    job = record_to_view(await authorized_job(redis, job_id, token))
+    await add_queue_position(redis, job)
+    return job
 
 
 @app.get("/api/jobs/{job_id}/download")

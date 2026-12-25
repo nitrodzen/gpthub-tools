@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { canLeave, running, type Output, type Queue } from './batches'
 import { combine, isPdfQueue, JOIN_LIMIT } from './combine'
-import { getCopy, type Language } from './i18n'
+import { getCopy, queueLabel, type Language } from './i18n'
 
 export function save({ blob, name }: Output) {
   const url = URL.createObjectURL(blob)
@@ -36,9 +36,10 @@ export function BatchPanel({ queue, language, stop, retry }: Props) {
   const count = parts.reduce((sum, part) => sum + (part.result ? part.files.length : 0), 0)
   const tooLarge = outputs.reduce((sum, out) => sum + out.blob.size, 0) > JOIN_LIMIT
   const time = new Date(queue.resumeAt || 0).toLocaleTimeString(ru ? 'ru' : 'en')
+  const queueStatus = phase === 'process' ? queueLabel(parts[current]?.job, language) : null
   const label = {
     upload: copy.uploading,
-    process: copy.running,
+    process: queueStatus ?? (parts[current]?.job?.status === 'running' ? copy.running : copy.checkingStatus),
     download: ru ? 'Получаем результат' : 'Fetching result',
     wait: copy.capacityWait + time,
     failed: ru ? 'Не все партии обработаны' : 'Some batches failed',
@@ -60,7 +61,7 @@ export function BatchPanel({ queue, language, stop, retry }: Props) {
   return <section className="batch-panel">
     <div className="job-panel">
       <div className="job-copy">
-        <strong role="status">{active && (ru ? 'Партия ' : 'Batch ') + (current + 1) + ' / ' + parts.length + ' · '}{label}</strong>
+        <strong role="status" className={queueStatus ? 'queue-status' : undefined}>{active && (ru ? 'Партия ' : 'Batch ') + (current + 1) + ' / ' + parts.length + ' · '}{label}</strong>
         <div className="progress" role="progressbar" aria-valuemin={0} aria-valuemax={total} aria-valuenow={count}>
           <span style={{ width: (100 * count / total) + '%' }} />
         </div>

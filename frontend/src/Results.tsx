@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { fetchResult, getJob, type Job, type Operation } from './api'
 import { combine, isPdfQueue, JOIN_LIMIT } from './combine'
-import { getCopy, type Language } from './i18n'
+import { getCopy, queueLabel, type Language } from './i18n'
 import { forget, receipts, recordStatus, RESULTS_CHANGED, type Receipt } from './resultHistory'
 import { save } from './BatchPanel'
 
@@ -74,11 +74,15 @@ function ResultGroup({ parts, jobs, language }: {
     {!complete && <p>{ru ? 'Доступна часть задания. Остальные файлы ещё не загружены или срок хранения истёк.' : 'Partial job. Some files have not been uploaded or have expired.'}</p>}
     {parts.map(item => {
       const job = jobs[item.capability.jobId]
+      const queueStatus = queueLabel(job, language)
       const done = job?.status === 'succeeded'
       const failed = job?.status === 'failed'
       return <div key={item.capability.jobId} className="receipt-part">
         <div>
-          <span>{first.total > item.count && item.first + '–' + (item.first + item.count - 1) + ' · '}{job?.resultName || (failed ? (ru ? 'Ошибка обработки' : 'Processing failed') : job?.status === 'running' ? getCopy(language).running : job ? getCopy(language).queued : (ru ? 'Проверяем…' : 'Checking…'))}</span>
+          <span className={queueStatus ? 'queue-status' : undefined}>
+            {first.total > item.count && item.first + '–' + (item.first + item.count - 1) + ' · '}
+            {queueStatus || job?.resultName || (failed ? (ru ? 'Ошибка обработки' : 'Processing failed') : job?.status === 'running' ? getCopy(language).running : (ru ? 'Проверяем…' : 'Checking…'))}
+          </span>
           {done && <small>{ru ? 'Доступно до ' : 'Available until '}{time(job.expiresAt)}</small>}
           {failed && <small>{getCopy(language).errors[job.error?.code || ''] || job.error?.message}</small>}
         </div>
@@ -164,6 +168,7 @@ export function Results({ language }: { language: Language }) {
   return <>
     <button className="results-trigger" aria-haspopup="dialog" aria-label={label} title={label} onClick={() => {
       setItems(receipts())
+      setJobs({})
       setOpen(true)
       dialog.current?.showModal()
     }}>

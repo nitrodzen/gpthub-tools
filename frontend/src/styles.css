@@ -177,6 +177,8 @@ main { width: min(1080px, calc(100% - 40px)); margin: 20px auto 0; position: rel
 .job-copy strong, .job-panel.failure strong { font-size: 12px; }
 .job-copy small { color: var(--muted); font-size: 10px; }
 .job-copy .progress-meta { font-variant-numeric: tabular-nums; }
+.queue-status { color: var(--accent); font-weight: 700; font-variant-numeric: tabular-nums; }
+.preview-button.queue-status:disabled { opacity: 1; background: var(--accent-soft); }
 .job-warnings { display: grid; gap: 5px; margin-top: 2px; }
 .job-copy .job-warnings-title { color: var(--warning); font-weight: 800; }
 .job-warnings ul { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }

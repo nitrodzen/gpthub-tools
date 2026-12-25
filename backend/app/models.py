@@ -93,6 +93,8 @@ class JobView(BaseModel):
     job_id: str = Field(alias="jobId")
     operation: Operation
     status: JobStatus
+    queue_position: int | None = Field(default=None, ge=1, alias="queuePosition")
+    waiting_for_previous: bool = Field(default=False, alias="waitingForPrevious")
     progress: int = 0
     total: int = 0
     created_at: str = Field(alias="createdAt")

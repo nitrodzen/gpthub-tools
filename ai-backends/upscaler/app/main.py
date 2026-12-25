@@ -115,15 +115,22 @@ def decode(raw):
         raise HTTPException(400, 'Invalid image') from exc
 
 
-def infer_tile(image, engine):
+def infer_tile(image, engine, box):
     data = np.asarray(image, dtype=np.float32).transpose(2, 0, 1)[None] / 255.0
+    left, top, right, bottom = box
     if isinstance(engine, ort.InferenceSession):
         result = engine.run(None, {engine.get_inputs()[0].name: data})[0][0]
+        core = result[:, top:bottom, left:right].transpose(1, 2, 0)
+        pixels = np.rint(np.clip(core, 0, 1) * 255).astype('uint8')
     else:
         tensor = torch.from_numpy(data).to(device=DEVICE, dtype=engine.dtype)
         with torch.inference_mode():
-            result = engine(tensor)[0].cpu().float().numpy()
-    return Image.fromarray(np.rint(np.clip(result.transpose(1, 2, 0), 0, 1) * 255).astype('uint8'))
+            # Keep full context in the network. Only the retained bytes need
+            # to cross the device boundary. Round to nearest even as in np.rint.
+            core = engine(tensor)[0, :, top:bottom, left:right].float()
+            pixels = (core.clamp(0, 1).mul_(255).round_().to(torch.uint8)
+                      .permute(1, 2, 0).contiguous().cpu().numpy())
+    return Image.fromarray(pixels)
 
 
 def process(image, key, scale, strength, face_restoration=0):
@@ -141,17 +148,21 @@ def process(image, key, scale, strength, face_restoration=0):
         for y in range(0, height, tile):
             for x in range(0, width, tile):
                 right, bottom = min(x + tile, width), min(y + tile, height)
-                left_pad, top_pad = max(0, x - pad), max(0, y - pad)
-                patch = rgb.crop((left_pad, top_pad, min(width, right + pad), min(height, bottom + pad)))
-                output = infer_tile(patch, engine)
-                output = output.crop(((x-left_pad)*native_scale, (y-top_pad)*native_scale,
-                                      (right-left_pad)*native_scale, (bottom-top_pad)*native_scale))
                 size = ((right-x)*scale, (bottom-y)*scale)
-                if output.size != size:
-                    output = output.resize(size, Image.Resampling.LANCZOS)
-                if strength < 100:
-                    original = rgb.crop((x,y,right,bottom)).resize(size, Image.Resampling.LANCZOS)
-                    output = Image.blend(original, output, strength / 100)
+                if strength == 0:
+                    # Identical to the original per-tile blend at alpha zero.
+                    output = rgb.crop((x,y,right,bottom)).resize(size, Image.Resampling.LANCZOS)
+                else:
+                    left_pad, top_pad = max(0, x - pad), max(0, y - pad)
+                    patch = rgb.crop((left_pad, top_pad, min(width, right + pad), min(height, bottom + pad)))
+                    box = ((x-left_pad)*native_scale, (y-top_pad)*native_scale,
+                           (right-left_pad)*native_scale, (bottom-top_pad)*native_scale)
+                    output = infer_tile(patch, engine, box)
+                    if output.size != size:
+                        output = output.resize(size, Image.Resampling.LANCZOS)
+                    if strength < 100:
+                        original = rgb.crop((x,y,right,bottom)).resize(size, Image.Resampling.LANCZOS)
+                        output = Image.blend(original, output, strength / 100)
                 result.paste(output, (x*scale, y*scale))
         if face_restoration:
             result, count = FACE_RESTORER.restore(rgb, result, scale, face_restoration)
@@ -188,7 +199,10 @@ async def upscale(file: UploadFile = File(...), scale: int = Form(4),
         background = Image.new('RGB', result.size, 'white')
         background.paste(result, mask=result.getchannel('A'))
         result = background
-    await asyncio.to_thread(result.save, buffer, format=fmt)
+    # A lower deflate effort changes file size only. Keep the original
+    # encoding near the upload limit for downstream pipeline steps.
+    params = {'compress_level': 2} if fmt == 'PNG' and result.width * result.height <= 10_000_000 else {}
+    await asyncio.to_thread(result.save, buffer, format=fmt, **params)
     elapsed = time.monotonic() - started
     return Response(buffer.getvalue(), media_type=f'image/{fmt.lower()}',
                     headers={'X-Processing-Seconds': f'{elapsed:.3f}', 'X-Model': key,

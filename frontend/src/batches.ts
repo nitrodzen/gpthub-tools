@@ -151,8 +151,11 @@ export async function runQueue(initial: Queue, signal: AbortSignal, publish: (qu
     const capability = part.capability
     if (!capability || part.result) continue
     try {
-      while (!signal.aborted && part.job?.status !== 'succeeded') {
+      if (part.job?.status !== 'succeeded') {
+        part.job = undefined
         report('process')
+      }
+      while (!signal.aborted && part.job?.status !== 'succeeded') {
         const job = await getJob(capability, signal)
         part.job = job
         if (part.receipt) recordStatus(part.receipt, job)
@@ -161,7 +164,10 @@ export async function runQueue(initial: Queue, signal: AbortSignal, publish: (qu
           part.error = job.error || { message: job.status }
           break
         }
-        if (job.status !== 'succeeded') await delay(1200, signal)
+        if (job.status !== 'succeeded') {
+          report('process')
+          await delay(1200, signal)
+        }
       }
       if (!signal.aborted && part.job?.status === 'succeeded') {
         report('download')

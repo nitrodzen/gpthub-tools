@@ -18,6 +18,8 @@ export type Job = {
   jobId: string
   operation: Operation
   status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
+  queuePosition?: number | null
+  waitingForPrevious?: boolean | null
   progress: number
   total: number
   createdAt: string

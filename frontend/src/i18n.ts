@@ -1,3 +1,5 @@
+import type { Job } from './api'
+
 export type Language = 'ru' | 'en'
 
 const copy = {
@@ -59,7 +61,10 @@ const copy = {
     process: 'Начать обработку',
     processing: 'Обрабатываем файлы',
     uploading: 'Загружаем и проверяем файл',
+    checkingStatus: 'Проверяем статус…',
     queued: 'Задание в очереди',
+    queuePosition: 'Место в очереди — {position}',
+    waitingForPrevious: 'Ждём завершения предыдущей партии',
     capacityWait: 'Сервис занят. Повторим попытку автоматически в ',
     running: 'Обработка на сервере',
     remaining: 'осталось примерно',
@@ -217,7 +222,10 @@ const copy = {
     process: 'Start processing',
     processing: 'Processing files',
     uploading: 'Uploading and checking the file',
+    checkingStatus: 'Checking status…',
     queued: 'Job is queued',
+    queuePosition: 'Queue position — {position}',
+    waitingForPrevious: 'Waiting for the previous batch to finish',
     capacityWait: 'Service busy. Retrying automatically at ',
     running: 'Processing on the server',
     remaining: 'about',
@@ -321,3 +329,13 @@ const copy = {
 
 export type Translation = (typeof copy)['ru']
 export const getCopy = (language: Language) => copy[language] as Translation
+
+export function queueLabel(job: Job | null | undefined, language: Language) {
+  if (job?.status !== 'queued') return null
+  const labels = getCopy(language)
+  if (job.waitingForPrevious) return labels.waitingForPrevious
+  const position = job.queuePosition
+  return position != null && Number.isSafeInteger(position) && position > 0
+    ? labels.queuePosition.replace('{position}', String(position))
+    : labels.queued
+}

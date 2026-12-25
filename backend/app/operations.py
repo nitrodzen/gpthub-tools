@@ -13,6 +13,7 @@ import sys
 import uuid
 import zipfile
 from contextlib import ExitStack, closing
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,7 @@ from PIL import Image, ImageOps
 from pillow_heif import register_heif_opener
 
 from .config import settings
+from .image_batch import first_copies, reuse_output
 from .models import ErrorCode, JobFailure, JobWarning, Operation
 from .office_operations import OperationResult
 
@@ -269,6 +271,25 @@ def convert_images(files: list[dict[str, Any]], output_dir: Path, options: dict[
     return package_outputs(output_dir, outputs, "converted-images.zip")
 
 
+def _missing_face(filename: str) -> JobWarning:
+    return JobWarning(
+        code="FACE_NOT_FOUND",
+        message=(
+            "No face detected in this image; the selected enhancement "
+            "was applied without face reconstruction."
+        ),
+        details={"file": filename},
+    )
+
+
+def _save_ai_output(data: bytes, destination: Path, fmt: str, options: dict) -> None:
+    if fmt == "png":
+        destination.write_bytes(data)
+    else:
+        with Image.open(BytesIO(data)) as image:
+            save_image(image, destination, fmt, int(options.get("quality", 100)))
+
+
 async def upscale(
     files: list[dict[str, Any]],
     output_dir: Path,
@@ -281,14 +302,44 @@ async def upscale(
     fmt = str(options.get("format", "jpeg")).lower()
     if fmt not in {"jpg", "jpeg", "png", "webp"}:
         raise JobFailure(ErrorCode.UNSUPPORTED_FORMAT, "Unsupported output image format")
-    upstream_format = "png"
+    copies = await asyncio.to_thread(first_copies, files)
+    no_face: set[int] = set()
     outputs: list[Path] = []
     timeout = httpx.Timeout(settings.job_timeout_seconds, connect=30)
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
         for index, item in enumerate(files, 1):
+            destination = output_dir / (
+                f"upscaled_{clean_stem(item['original'])}_{index}{image_extension(fmt)}"
+            )
+            previous = copies[index - 1]
+            if previous is not None:
+                reuse_output(outputs[previous], destination)
+                if previous in no_face and warnings is not None:
+                    warnings.append(_missing_face(item["original"]))
+                outputs.append(destination)
+                continue
             with Image.open(item["path"]) as source_image:
-                oriented = ImageOps.exif_transpose(source_image)
-                expected_size = (oriented.width * scale, oriented.height * scale)
+                width, height = source_image.size
+                if scale == 1 and not options.get("faceRestoration") and int(
+                    options.get("strength", 100)
+                ) == 0:
+                    # At zero blend the native-size clean model returns the
+                    # oriented input exactly, including its original alpha.
+                    image = ImageOps.exif_transpose(source_image).convert("RGBA")
+                    image.info.clear()
+                    if fmt == "png":
+                        image.save(destination, format="PNG")
+                    else:
+                        save_image(image, destination, fmt, int(options.get("quality", 100)))
+                    image.close()
+                    outputs.append(destination)
+                    continue
+                if source_image.format == "TIFF":
+                    # The TIFF decoder may apply orientation during load.
+                    width, height = ImageOps.exif_transpose(source_image).size
+                elif source_image.getexif().get(274) in (5, 6, 7, 8):
+                    width, height = height, width
+                expected_size = (width * scale, height * scale)
             with Path(item["path"]).open("rb") as source:
                 response = await client.post(
                     (settings.enhance_url or settings.upscale_url)
@@ -303,40 +354,24 @@ async def upscale(
                     },
                     data={
                         "scale": str(scale),
-                        "format": upstream_format,
+                        "format": "png",
                         "model": str(options.get("model", "standard")),
                         "strength": str(options.get("strength", 100)),
                         "face_restoration": str(options.get("faceRestoration", 0)),
                     },
                 )
-            raw = output_dir / f"upscaled_{clean_stem(item['original'])}_{index}.png"
-            raw.write_bytes(validated_upscale_png(response, expected_size))
+            data = validated_upscale_png(response, expected_size)
             if (
                 options.get("faceRestoration", 0)
                 and response.headers.get("x-faces-restored") == "0"
                 and warnings is not None
             ):
-                warnings.append(
-                    JobWarning(
-                        code="FACE_NOT_FOUND",
-                        message=(
-                            "No face detected in this image; the selected enhancement "
-                            "was applied without face reconstruction."
-                        ),
-                        details={"file": item["original"]},
-                    )
-                )
+                no_face.add(index - 1)
+                warnings.append(_missing_face(item["original"]))
             await response.aclose()
             del response
-            if fmt != "png":
-                destination = output_dir / (
-                    f"upscaled_{clean_stem(item['original'])}_{index}{image_extension(fmt)}"
-                )
-                with Image.open(raw) as image:
-                    save_image(image, destination, fmt, int(options.get("quality", 100)))
-                raw.unlink(missing_ok=True)
-            else:
-                destination = raw
+            _save_ai_output(data, destination, fmt, options)
+            del data
             outputs.append(destination)
     return package_outputs(output_dir, outputs, "upscaled-images.zip")
 
@@ -347,10 +382,19 @@ async def remove_background(
     fmt = str(options.get("format", "png")).lower()
     if fmt not in {"png", "webp"}:
         raise JobFailure(ErrorCode.UNSUPPORTED_FORMAT, "Background removal supports PNG and WebP")
+    copies = await asyncio.to_thread(first_copies, files)
     outputs: list[Path] = []
     timeout = httpx.Timeout(settings.job_timeout_seconds, connect=30)
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
         for index, item in enumerate(files, 1):
+            destination = output_dir / (
+                f"no-background_{clean_stem(item['original'])}_{index}{image_extension(fmt)}"
+            )
+            previous = copies[index - 1]
+            if previous is not None:
+                reuse_output(outputs[previous], destination)
+                outputs.append(destination)
+                continue
             with Path(item["path"]).open("rb") as source:
                 response = await client.post(
                     settings.background_url,
@@ -374,15 +418,9 @@ async def remove_background(
                 raise JobFailure(
                     ErrorCode.UPSTREAM_ERROR, "The background removal response was invalid"
                 ) from exc
-            png = output_dir / f"no-background_{clean_stem(item['original'])}_{index}.png"
-            png.write_bytes(image_bytes)
-            if fmt == "webp":
-                destination = png.with_suffix(".webp")
-                with Image.open(png) as image:
-                    save_image(image, destination, "webp", int(options.get("quality", 100)))
-                png.unlink(missing_ok=True)
-            else:
-                destination = png
+            del response, payload
+            _save_ai_output(image_bytes, destination, fmt, options)
+            del image_bytes
             outputs.append(destination)
     return package_outputs(output_dir, outputs, "background-removed.zip")
 
